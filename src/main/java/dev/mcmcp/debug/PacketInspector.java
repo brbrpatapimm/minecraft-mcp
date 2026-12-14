@@ -5,10 +5,14 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
+import net.minecraft.network.protocol.Packet;
+
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.List;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
@@ -18,7 +22,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
-import net.minecraft.class_2596;
 
 public final class PacketInspector {
     public record PacketRecord(
@@ -43,17 +46,38 @@ public final class PacketInspector {
         }
     }
 
+    private static final ConcurrentHashMap<Class<?>, Field[]> FIELD_CACHE = new ConcurrentHashMap<>();
+
+    @FunctionalInterface
+    public interface PacketListener {
+        void onPacket(PacketRecord record);
+    }
+
     private final int maxEntries;
     private final Deque<PacketRecord> buffer = new ArrayDeque<>();
     private final AtomicLong nextId = new AtomicLong(1);
     private final AtomicBoolean captureEnabled = new AtomicBoolean(true);
-    private final AtomicBoolean captureFields = new AtomicBoolean(true);
+    private final AtomicBoolean captureFields;
     private final ConcurrentHashMap<String, AtomicLong> countsByPacket = new ConcurrentHashMap<>();
     private final AtomicLong totalInbound = new AtomicLong(0);
     private final AtomicLong totalOutbound = new AtomicLong(0);
+    private final java.util.concurrent.CopyOnWriteArrayList<PacketListener> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     public PacketInspector(int maxEntries) {
+        this(maxEntries, false);
+    }
+
+    public PacketInspector(int maxEntries, boolean captureFieldsDefault) {
         this.maxEntries = Math.max(200, maxEntries);
+        this.captureFields = new AtomicBoolean(captureFieldsDefault);
+    }
+
+    public void addListener(PacketListener listener) {
+        if (listener != null) listeners.add(listener);
+    }
+
+    public void removeListener(PacketListener listener) {
+        listeners.remove(listener);
     }
 
     public void setCaptureEnabled(boolean enabled) {
@@ -68,7 +92,11 @@ public final class PacketInspector {
         captureFields.set(enabled);
     }
 
-    public void record(String direction, class_2596<?> packet) {
+    public boolean isCaptureFieldsEnabled() {
+        return captureFields.get();
+    }
+
+    public void record(String direction, Packet<?> packet) {
         if (!captureEnabled.get() || packet == null) return;
 
         if ("S2C".equals(direction)) {
@@ -79,7 +107,7 @@ public final class PacketInspector {
 
         String packetTypeId;
         try {
-            packetTypeId = String.valueOf(packet.method_65080().comp_2231());
+            packetTypeId = String.valueOf(packet.type().id());
         } catch (Throwable t) {
             packetTypeId = packet.getClass().getSimpleName();
         }
@@ -103,6 +131,12 @@ public final class PacketInspector {
                 buffer.removeFirst();
             }
             buffer.addLast(rec);
+        }
+        for (PacketListener listener : listeners) {
+            try {
+                listener.onPacket(rec);
+            } catch (Throwable ignored) {
+            }
         }
     }
 
@@ -150,6 +184,7 @@ public final class PacketInspector {
 
         JsonObject res = new JsonObject();
         res.addProperty("captureEnabled", captureEnabled.get());
+        res.addProperty("captureFieldsEnabled", captureFields.get());
         res.addProperty("buffered", buffered);
         res.addProperty("latestId", latestId);
         res.addProperty("totalInbound", totalInbound.get());
@@ -164,6 +199,7 @@ public final class PacketInspector {
         int safeTop = Math.max(1, Math.min(topN <= 0 ? 30 : topN, 200));
         JsonObject res = new JsonObject();
         res.addProperty("captureEnabled", captureEnabled.get());
+        res.addProperty("captureFieldsEnabled", captureFields.get());
         res.addProperty("totalInbound", totalInbound.get());
         res.addProperty("totalOutbound", totalOutbound.get());
         res.addProperty("uniqueTypes", countsByPacket.size());
@@ -191,23 +227,33 @@ public final class PacketInspector {
         totalOutbound.set(0);
     }
 
-    private static JsonObject extractShallowFields(Object obj) {
-        JsonObject out = new JsonObject();
-        Class<?> cls = obj.getClass();
-        int fieldCount = 0;
-        while (cls != null && cls != Object.class && fieldCount < 16) {
-            for (Field f : cls.getDeclaredFields()) {
-                if (fieldCount >= 16) break;
-                if (Modifier.isStatic(f.getModifiers())) continue;
-                try {
-                    f.setAccessible(true);
-                    Object val = f.get(obj);
-                    out.add(f.getName(), summarizeValue(val));
-                    fieldCount++;
-                } catch (Throwable ignored) {
+    private static Field[] getCachedInstanceFields(Class<?> root) {
+        return FIELD_CACHE.computeIfAbsent(root, clazz -> {
+            List<Field> result = new ArrayList<>(16);
+            Class<?> cur = clazz;
+            while (cur != null && cur != Object.class && result.size() < 16) {
+                for (Field f : cur.getDeclaredFields()) {
+                    if (result.size() >= 16) break;
+                    if (Modifier.isStatic(f.getModifiers())) continue;
+                    try {
+                        f.setAccessible(true);
+                        result.add(f);
+                    } catch (Throwable ignored) {
+                    }
                 }
+                cur = cur.getSuperclass();
             }
-            cls = cls.getSuperclass();
+            return result.toArray(new Field[0]);
+        });
+    }
+
+    static JsonObject extractShallowFields(Object obj) {
+        JsonObject out = new JsonObject();
+        for (Field f : getCachedInstanceFields(obj.getClass())) {
+            try {
+                out.add(f.getName(), summarizeValue(f.get(obj)));
+            } catch (Throwable ignored) {
+            }
         }
         return out;
     }

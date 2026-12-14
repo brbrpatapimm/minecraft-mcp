@@ -26,10 +26,11 @@ public final class McpConfig {
     public boolean allowScripts = true;
     public boolean allowInputSimulation = true;
     public boolean allowReflection = true;
-    public boolean showHudStatus = true;
+    public boolean showHudStatus = false;
     public int mainThreadTimeoutMs = 5000;
     public int scriptInstructionLimit = 2_000_000;
     public int scriptTimeoutMs = 2000;
+    public boolean capturePacketFieldsByDefault = false;
     public int logBufferSize = 2000;
     public int packetBufferSize = 2000;
     public int eventBufferSize = 2000;

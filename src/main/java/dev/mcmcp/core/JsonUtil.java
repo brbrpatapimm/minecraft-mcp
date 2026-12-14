@@ -6,13 +6,15 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+
 import java.util.Map;
-import net.minecraft.class_2338;
-import net.minecraft.class_238;
-import net.minecraft.class_243;
 
 public final class JsonUtil {
     public static final Gson GSON = new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
+    public static final Gson COMPACT_GSON = new GsonBuilder().disableHtmlEscaping().create();
     public static final Gson PRETTY_GSON = new GsonBuilder().disableHtmlEscaping().setPrettyPrinting().create();
 
     private JsonUtil() {}
@@ -67,30 +69,30 @@ public final class JsonUtil {
         }
     }
 
-    public static JsonObject vec3(class_243 v) {
+    public static JsonObject vec3(Vec3 v) {
         JsonObject o = new JsonObject();
-        o.addProperty("x", round3(v.field_1352));
-        o.addProperty("y", round3(v.field_1351));
-        o.addProperty("z", round3(v.field_1350));
+        o.addProperty("x", round3(v.x));
+        o.addProperty("y", round3(v.y));
+        o.addProperty("z", round3(v.z));
         return o;
     }
 
-    public static JsonObject blockPos(class_2338 pos) {
+    public static JsonObject blockPos(BlockPos pos) {
         JsonObject o = new JsonObject();
-        o.addProperty("x", pos.method_10263());
-        o.addProperty("y", pos.method_10264());
-        o.addProperty("z", pos.method_10260());
+        o.addProperty("x", pos.getX());
+        o.addProperty("y", pos.getY());
+        o.addProperty("z", pos.getZ());
         return o;
     }
 
-    public static JsonObject aabb(class_238 box) {
+    public static JsonObject aabb(AABB box) {
         JsonObject o = new JsonObject();
-        o.addProperty("minX", round3(box.field_1323));
-        o.addProperty("minY", round3(box.field_1322));
-        o.addProperty("minZ", round3(box.field_1321));
-        o.addProperty("maxX", round3(box.field_1320));
-        o.addProperty("maxY", round3(box.field_1325));
-        o.addProperty("maxZ", round3(box.field_1324));
+        o.addProperty("minX", round3(box.minX));
+        o.addProperty("minY", round3(box.minY));
+        o.addProperty("minZ", round3(box.minZ));
+        o.addProperty("maxX", round3(box.maxX));
+        o.addProperty("maxY", round3(box.maxY));
+        o.addProperty("maxZ", round3(box.maxZ));
         return o;
     }
 
@@ -121,6 +123,24 @@ public final class JsonUtil {
         return p;
     }
 
+    public static JsonObject enumProp(String description, String... values) {
+        JsonObject p = new JsonObject();
+        p.addProperty("type", "string");
+        p.addProperty("description", description);
+        JsonArray arr = new JsonArray();
+        for (String v : values) arr.add(v);
+        p.add("enum", arr);
+        return p;
+    }
+
+    public static JsonObject arrayProp(String description, JsonObject itemsSchema) {
+        JsonObject p = new JsonObject();
+        p.addProperty("type", "array");
+        p.addProperty("description", description);
+        p.add("items", itemsSchema);
+        return p;
+    }
+
     public static JsonObject ok(String message) {
         JsonObject o = new JsonObject();
         o.addProperty("ok", true);
@@ -132,6 +152,12 @@ public final class JsonUtil {
         JsonObject o = new JsonObject();
         o.addProperty("ok", false);
         o.addProperty("error", message);
+        return o;
+    }
+
+    public static JsonObject error(String message, String hint) {
+        JsonObject o = error(message);
+        if (hint != null && !hint.isBlank()) o.addProperty("hint", hint);
         return o;
     }
 

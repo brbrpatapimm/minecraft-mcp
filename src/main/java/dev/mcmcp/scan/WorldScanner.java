@@ -4,42 +4,45 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.MainThreadDispatcher;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientPacketListener;
+import net.minecraft.client.multiplayer.PlayerInfo;
+import net.minecraft.client.multiplayer.ServerData;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.nbt.CompoundTag;
+import net.minecraft.world.effect.MobEffectInstance;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.item.ItemEntity;
+import net.minecraft.world.entity.player.Inventory;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.entity.projectile.ProjectileUtil;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.ClipContext;
+import net.minecraft.world.level.LightLayer;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.EntityHitResult;
+import net.minecraft.world.phys.HitResult;
+import net.minecraft.world.phys.Vec3;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import net.minecraft.class_1293;
-import net.minecraft.class_1297;
-import net.minecraft.class_1309;
-import net.minecraft.class_1542;
-import net.minecraft.class_1657;
-import net.minecraft.class_1661;
-import net.minecraft.class_1675;
-import net.minecraft.class_1799;
-import net.minecraft.class_1944;
-import net.minecraft.class_1959;
-import net.minecraft.class_2338;
-import net.minecraft.class_238;
-import net.minecraft.class_239;
-import net.minecraft.class_243;
-import net.minecraft.class_2487;
-import net.minecraft.class_2586;
-import net.minecraft.class_2680;
-import net.minecraft.class_2769;
-import net.minecraft.class_2818;
-import net.minecraft.class_310;
-import net.minecraft.class_3959;
-import net.minecraft.class_3965;
-import net.minecraft.class_3966;
-import net.minecraft.class_634;
-import net.minecraft.class_638;
-import net.minecraft.class_640;
-import net.minecraft.class_642;
-import net.minecraft.class_6880;
-import net.minecraft.class_746;
-import net.minecraft.class_7923;
 
 public final class WorldScanner {
     private final MainThreadDispatcher dispatcher;
@@ -56,26 +59,26 @@ public final class WorldScanner {
         boolean includePlayer = JsonUtil.getBool(args, "includeSelf", false);
 
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
-            class_638 level = mc.field_1687;
-            class_746 player = mc.field_1724;
+            Minecraft mc = Minecraft.getInstance();
+            ClientLevel level = mc.level;
+            LocalPlayer player = mc.player;
             if (level == null || player == null) {
                 return JsonUtil.error("Not in a world (level or player is null).");
             }
 
-            class_243 origin = player.method_73189();
+            Vec3 origin = player.position();
             double radiusSq = radius * radius;
 
             List<EntityDist> matches = new ArrayList<>();
-            for (class_1297 entity : level.method_18112()) {
+            for (Entity entity : level.entitiesForRendering()) {
                 if (!includePlayer && entity == player) continue;
-                double distSq = entity.method_73189().method_1025(origin);
+                double distSq = entity.position().distanceToSqr(origin);
                 if (distSq > radiusSq) continue;
 
-                String typeId = String.valueOf(class_7923.field_41177.method_10221(entity.method_5864()));
+                String typeId = String.valueOf(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()));
                 if (!typeFilter.isEmpty() && !typeId.toLowerCase(Locale.ROOT).contains(typeFilter)) continue;
 
-                String displayName = entity.method_5476() != null ? entity.method_5476().getString() : entity.method_5477().getString();
+                String displayName = entity.getDisplayName() != null ? entity.getDisplayName().getString() : entity.getName().getString();
                 if (!nameFilter.isEmpty() && !displayName.toLowerCase(Locale.ROOT).contains(nameFilter)) continue;
 
                 matches.add(new EntityDist(entity, Math.sqrt(distSq), typeId, displayName));
@@ -110,16 +113,16 @@ public final class WorldScanner {
         boolean hasCenter = args.has("x") && args.has("y") && args.has("z");
 
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
-            class_638 level = mc.field_1687;
-            class_746 player = mc.field_1724;
+            Minecraft mc = Minecraft.getInstance();
+            ClientLevel level = mc.level;
+            LocalPlayer player = mc.player;
             if (level == null || player == null) {
                 return JsonUtil.error("Not in a world.");
             }
 
-            class_2338 center = hasCenter
-                    ? new class_2338(JsonUtil.getInt(args, "x", 0), JsonUtil.getInt(args, "y", 0), JsonUtil.getInt(args, "z", 0))
-                    : player.method_24515();
+            BlockPos center = hasCenter
+                    ? new BlockPos(JsonUtil.getInt(args, "x", 0), JsonUtil.getInt(args, "y", 0), JsonUtil.getInt(args, "z", 0))
+                    : player.blockPosition();
 
             JsonArray blocks = new JsonArray();
             Map<String, Integer> counts = new HashMap<>();
@@ -127,22 +130,22 @@ public final class WorldScanner {
             int matched = 0;
 
             if (onlyBlockEntities) {
-                int minChunkX = (center.method_10263() - radius) >> 4;
-                int maxChunkX = (center.method_10263() + radius) >> 4;
-                int minChunkZ = (center.method_10260() - radius) >> 4;
-                int maxChunkZ = (center.method_10260() + radius) >> 4;
+                int minChunkX = (center.getX() - radius) >> 4;
+                int maxChunkX = (center.getX() + radius) >> 4;
+                int minChunkZ = (center.getZ() - radius) >> 4;
+                int maxChunkZ = (center.getZ() + radius) >> 4;
                 double radiusSq = (double) radius * radius;
 
                 for (int cx = minChunkX; cx <= maxChunkX; cx++) {
                     for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
-                        class_2818 chunk = level.method_2935().method_21730(cx, cz);
+                        LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
                         if (chunk == null) continue;
-                        for (Map.Entry<class_2338, class_2586> entry : chunk.method_12214().entrySet()) {
-                            class_2338 pos = entry.getKey();
-                            if (pos.method_10262(center) > radiusSq) continue;
+                        for (Map.Entry<BlockPos, BlockEntity> entry : chunk.getBlockEntities().entrySet()) {
+                            BlockPos pos = entry.getKey();
+                            if (pos.distSqr(center) > radiusSq) continue;
                             scanned++;
-                            class_2680 state = level.method_8320(pos);
-                            String blockId = String.valueOf(class_7923.field_41175.method_10221(state.method_26204()));
+                            BlockState state = level.getBlockState(pos);
+                            String blockId = String.valueOf(BuiltInRegistries.BLOCK.getKey(state.getBlock()));
                             if (!blockFilter.isEmpty() && !blockId.toLowerCase(Locale.ROOT).contains(blockFilter)) continue;
 
                             matched++;
@@ -154,29 +157,73 @@ public final class WorldScanner {
                     }
                 }
             } else {
-                class_2338.class_2339 cursor = new class_2338.class_2339();
-                int minY = Math.max(level.method_31607(), center.method_10264() - radius);
-                int maxY = Math.min(level.method_31600() - 1, center.method_10264() + radius);
+                int minX = center.getX() - radius;
+                int maxX = center.getX() + radius;
+                int minZ = center.getZ() - radius;
+                int maxZ = center.getZ() + radius;
+                int minY = Math.max(level.getMinY(), center.getY() - radius);
+                int maxY = Math.min(level.getMaxY() - 1, center.getY() + radius);
+                int minChunkX = minX >> 4;
+                int maxChunkX = maxX >> 4;
+                int minChunkZ = minZ >> 4;
+                int maxChunkZ = maxZ >> 4;
+                int levelMinY = level.getMinY();
+                Map<Block, String> blockIdCache = new HashMap<>(64);
+                Map<Block, Boolean> blockMatchCache = new HashMap<>(64);
 
-                for (int dx = -radius; dx <= radius; dx++) {
-                    for (int dz = -radius; dz <= radius; dz++) {
-                        int x = center.method_10263() + dx;
-                        int z = center.method_10260() + dz;
-                        if (level.method_2935().method_21730(x >> 4, z >> 4) == null) continue;
-                        for (int y = minY; y <= maxY; y++) {
-                            cursor.method_10103(x, y, z);
-                            class_2680 state = level.method_8320(cursor);
-                            scanned++;
-                            if (!includeAir && state.method_26215()) continue;
-                            String blockId = String.valueOf(class_7923.field_41175.method_10221(state.method_26204()));
-                            if (!blockFilter.isEmpty() && !blockId.toLowerCase(Locale.ROOT).contains(blockFilter)) continue;
+                for (int cx = minChunkX; cx <= maxChunkX; cx++) {
+                    int chunkBaseX = cx << 4;
+                    int lxStart = Math.max(0, minX - chunkBaseX);
+                    int lxEnd = Math.min(15, maxX - chunkBaseX);
+                    for (int cz = minChunkZ; cz <= maxChunkZ; cz++) {
+                        LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
+                        if (chunk == null) continue;
+                        int chunkBaseZ = cz << 4;
+                        int lzStart = Math.max(0, minZ - chunkBaseZ);
+                        int lzEnd = Math.min(15, maxZ - chunkBaseZ);
+                        LevelChunkSection[] sections = chunk.getSections();
+                        int minSecIdx = Math.max(0, (minY - levelMinY) >> 4);
+                        int maxSecIdx = Math.min(sections.length - 1, (maxY - levelMinY) >> 4);
 
-                            matched++;
-                            counts.merge(blockId, 1, Integer::sum);
-                            if (blocks.size() < maxResults) {
-                                class_2338 imm = cursor.method_10062();
-                                class_2586 be = state.method_31709() ? level.method_8321(imm) : null;
-                                blocks.add(serializeBlock(level, imm, state, be, be != null));
+                        for (int secIdx = minSecIdx; secIdx <= maxSecIdx; secIdx++) {
+                            LevelChunkSection section = sections[secIdx];
+                            int secBaseY = levelMinY + (secIdx << 4);
+                            int lyStart = Math.max(0, minY - secBaseY);
+                            int lyEnd = Math.min(15, maxY - secBaseY);
+                            int sectionVolume = (lxEnd - lxStart + 1) * (lzEnd - lzStart + 1) * (lyEnd - lyStart + 1);
+
+                            if (!includeAir && (section == null || section.hasOnlyAir())) {
+                                scanned += sectionVolume;
+                                continue;
+                            }
+                            for (int ly = lyStart; ly <= lyEnd; ly++) {
+                                int y = secBaseY + ly;
+                                for (int lx = lxStart; lx <= lxEnd; lx++) {
+                                    int x = chunkBaseX + lx;
+                                    for (int lz = lzStart; lz <= lzEnd; lz++) {
+                                        BlockState state = section.getBlockState(lx, ly, lz);
+                                        scanned++;
+                                        if (!includeAir && state.isAir()) continue;
+                                        Block block = state.getBlock();
+                                        if (!blockFilter.isEmpty()) {
+                                            Boolean ok = blockMatchCache.get(block);
+                                            if (ok == null) {
+                                                String id = blockIdCache.computeIfAbsent(block, b -> String.valueOf(BuiltInRegistries.BLOCK.getKey(b)));
+                                                ok = id.toLowerCase(Locale.ROOT).contains(blockFilter);
+                                                blockMatchCache.put(block, ok);
+                                            }
+                                            if (!ok) continue;
+                                        }
+                                        String blockId = blockIdCache.computeIfAbsent(block, b -> String.valueOf(BuiltInRegistries.BLOCK.getKey(b)));
+                                        matched++;
+                                        counts.merge(blockId, 1, Integer::sum);
+                                        if (blocks.size() < maxResults) {
+                                            BlockPos imm = new BlockPos(x, y, chunkBaseZ + lz);
+                                            BlockEntity be = state.hasBlockEntity() ? chunk.getBlockEntity(imm) : null;
+                                            blocks.add(serializeBlock(level, imm, state, be, be != null));
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -208,21 +255,21 @@ public final class WorldScanner {
         int z = JsonUtil.getInt(args, "z", 0);
 
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
-            class_638 level = mc.field_1687;
+            Minecraft mc = Minecraft.getInstance();
+            ClientLevel level = mc.level;
             if (level == null) return JsonUtil.error("Not in a world.");
 
-            class_2338 pos = new class_2338(x, y, z);
-            class_2680 state = level.method_8320(pos);
-            class_2586 be = level.method_8321(pos);
+            BlockPos pos = new BlockPos(x, y, z);
+            BlockState state = level.getBlockState(pos);
+            BlockEntity be = level.getBlockEntity(pos);
             JsonObject out = serializeBlock(level, pos, state, be, true);
             out.addProperty("ok", true);
-            out.addProperty("skyLight", level.method_8314(class_1944.field_9284, pos));
-            out.addProperty("blockLight", level.method_8314(class_1944.field_9282, pos));
-            out.addProperty("isSolid", state.method_26216());
-            out.addProperty("fluid", String.valueOf(class_7923.field_41173.method_10221(state.method_26227().method_15772())));
-            class_6880<class_1959> biome = level.method_23753(pos);
-            out.addProperty("biome", biome.method_40230().map(k -> k.method_29177().toString()).orElse("unknown"));
+            out.addProperty("skyLight", level.getBrightness(LightLayer.SKY, pos));
+            out.addProperty("blockLight", level.getBrightness(LightLayer.BLOCK, pos));
+            out.addProperty("isSolid", state.isSolidRender());
+            out.addProperty("fluid", String.valueOf(BuiltInRegistries.FLUID.getKey(state.getFluidState().getType())));
+            Holder<Biome> biome = level.getBiome(pos);
+            out.addProperty("biome", biome.unwrapKey().map(k -> k.identifier().toString()).orElse("unknown"));
             return out;
         });
     }
@@ -233,32 +280,32 @@ public final class WorldScanner {
         boolean includeEntities = JsonUtil.getBool(args, "includeEntities", true);
 
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
-            class_638 level = mc.field_1687;
-            class_746 player = mc.field_1724;
+            Minecraft mc = Minecraft.getInstance();
+            ClientLevel level = mc.level;
+            LocalPlayer player = mc.player;
             if (level == null || player == null) return JsonUtil.error("Not in a world.");
 
-            class_243 eye = player.method_5836(1.0f);
-            class_243 look = player.method_5828(1.0f);
-            class_243 end = eye.method_1019(look.method_1021(maxDist));
+            Vec3 eye = player.getEyePosition(1.0f);
+            Vec3 look = player.getViewVector(1.0f);
+            Vec3 end = eye.add(look.scale(maxDist));
 
-            class_3965 blockHit = level.method_17742(new class_3959(
+            BlockHitResult blockHit = level.clip(new ClipContext(
                     eye, end,
-                    class_3959.class_3960.field_17559,
-                    includeFluids ? class_3959.class_242.field_1347 : class_3959.class_242.field_1348,
+                    ClipContext.Block.OUTLINE,
+                    includeFluids ? ClipContext.Fluid.ANY : ClipContext.Fluid.NONE,
                     player
             ));
 
-            double bestDistSq = blockHit.method_17783() != class_239.class_240.field_1333
-                    ? blockHit.method_17784().method_1025(eye)
+            double bestDistSq = blockHit.getType() != HitResult.Type.MISS
+                    ? blockHit.getLocation().distanceToSqr(eye)
                     : maxDist * maxDist;
 
-            class_3966 entityHit = null;
+            EntityHitResult entityHit = null;
             if (includeEntities) {
-                class_238 searchBox = player.method_5829().method_18804(look.method_1021(maxDist)).method_1014(1.0);
-                entityHit = class_1675.method_18075(
+                AABB searchBox = player.getBoundingBox().expandTowards(look.scale(maxDist)).inflate(1.0);
+                entityHit = ProjectileUtil.getEntityHitResult(
                         player, eye, end, searchBox,
-                        e -> !e.method_7325() && e.method_5863(),
+                        e -> !e.isSpectator() && e.isPickable(),
                         bestDistSq
                 );
             }
@@ -269,28 +316,28 @@ public final class WorldScanner {
             res.add("direction", JsonUtil.vec3(look));
 
             if (entityHit != null) {
-                class_1297 e = entityHit.method_17782();
+                Entity e = entityHit.getEntity();
                 res.addProperty("hitType", "ENTITY");
-                res.add("hitLocation", JsonUtil.vec3(entityHit.method_17784()));
-                res.addProperty("distance", JsonUtil.round3(entityHit.method_17784().method_1022(eye)));
-                String typeId = String.valueOf(class_7923.field_41177.method_10221(e.method_5864()));
-                res.add("entity", serializeEntity(e, entityHit.method_17784().method_1022(eye), typeId, e.method_5476().getString()));
-            } else if (blockHit.method_17783() == class_239.class_240.field_1332) {
-                class_2338 pos = blockHit.method_17777();
-                class_2680 state = level.method_8320(pos);
+                res.add("hitLocation", JsonUtil.vec3(entityHit.getLocation()));
+                res.addProperty("distance", JsonUtil.round3(entityHit.getLocation().distanceTo(eye)));
+                String typeId = String.valueOf(BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()));
+                res.add("entity", serializeEntity(e, entityHit.getLocation().distanceTo(eye), typeId, e.getDisplayName().getString()));
+            } else if (blockHit.getType() == HitResult.Type.BLOCK) {
+                BlockPos pos = blockHit.getBlockPos();
+                BlockState state = level.getBlockState(pos);
                 res.addProperty("hitType", "BLOCK");
-                res.add("hitLocation", JsonUtil.vec3(blockHit.method_17784()));
-                res.addProperty("distance", JsonUtil.round3(blockHit.method_17784().method_1022(eye)));
-                res.addProperty("face", blockHit.method_17780().method_10151());
-                res.add("block", serializeBlock(level, pos, state, level.method_8321(pos), true));
+                res.add("hitLocation", JsonUtil.vec3(blockHit.getLocation()));
+                res.addProperty("distance", JsonUtil.round3(blockHit.getLocation().distanceTo(eye)));
+                res.addProperty("face", blockHit.getDirection().getName());
+                res.add("block", serializeBlock(level, pos, state, level.getBlockEntity(pos), true));
             } else {
                 res.addProperty("hitType", "MISS");
             }
 
-            if (mc.field_1765 != null) {
+            if (mc.hitResult != null) {
                 JsonObject vanillaHit = new JsonObject();
-                vanillaHit.addProperty("type", mc.field_1765.method_17783().name());
-                vanillaHit.add("location", JsonUtil.vec3(mc.field_1765.method_17784()));
+                vanillaHit.addProperty("type", mc.hitResult.getType().name());
+                vanillaHit.add("location", JsonUtil.vec3(mc.hitResult.getLocation()));
                 res.add("vanillaCrosshairHit", vanillaHit);
             }
             return res;
@@ -299,67 +346,68 @@ public final class WorldScanner {
 
     public JsonObject getPlayerState(JsonObject args) {
         boolean includeInventory = JsonUtil.getBool(args, "includeInventory", true);
+        boolean includeRawComponents = JsonUtil.getBool(args, "includeRawComponents", false);
 
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
-            class_746 player = mc.field_1724;
-            class_638 level = mc.field_1687;
+            Minecraft mc = Minecraft.getInstance();
+            LocalPlayer player = mc.player;
+            ClientLevel level = mc.level;
             if (player == null || level == null) return JsonUtil.error("Not in a world.");
 
             JsonObject res = new JsonObject();
             res.addProperty("ok", true);
-            res.addProperty("name", player.method_5477().getString());
-            res.addProperty("uuid", player.method_5845());
-            res.addProperty("entityId", player.method_5628());
-            res.addProperty("dimension", level.method_27983().method_29177().toString());
-            res.add("pos", JsonUtil.vec3(player.method_73189()));
-            res.add("eyePos", JsonUtil.vec3(player.method_5836(1.0f)));
-            res.add("blockPos", JsonUtil.blockPos(player.method_24515()));
-            res.add("velocity", JsonUtil.vec3(player.method_18798()));
-            res.addProperty("yaw", JsonUtil.round3(player.method_36454()));
-            res.addProperty("pitch", JsonUtil.round3(player.method_36455()));
-            res.addProperty("health", player.method_6032());
-            res.addProperty("maxHealth", player.method_6063());
-            res.addProperty("absorption", player.method_6067());
-            res.addProperty("armor", player.method_6096());
-            res.addProperty("food", player.method_7344().method_7586());
-            res.addProperty("saturation", JsonUtil.round3(player.method_7344().method_7589()));
-            res.addProperty("xpLevel", player.field_7520);
-            res.addProperty("xpProgress", JsonUtil.round3(player.field_7510));
-            res.addProperty("airSupply", player.method_5669());
-            res.addProperty("onGround", player.method_24828());
-            res.addProperty("sprinting", player.method_5624());
-            res.addProperty("sneaking", player.method_5715());
-            res.addProperty("swimming", player.method_5681());
-            res.addProperty("flying", player.method_31549().field_7479);
-            res.addProperty("creative", player.method_68878());
-            res.addProperty("spectator", player.method_7325());
-            res.addProperty("pose", player.method_18376().name());
-            if (mc.field_1761 != null) {
-                res.addProperty("gameMode", mc.field_1761.method_2920().method_8381());
+            res.addProperty("name", player.getName().getString());
+            res.addProperty("uuid", player.getStringUUID());
+            res.addProperty("entityId", player.getId());
+            res.addProperty("dimension", level.dimension().identifier().toString());
+            res.add("pos", JsonUtil.vec3(player.position()));
+            res.add("eyePos", JsonUtil.vec3(player.getEyePosition(1.0f)));
+            res.add("blockPos", JsonUtil.blockPos(player.blockPosition()));
+            res.add("velocity", JsonUtil.vec3(player.getDeltaMovement()));
+            res.addProperty("yaw", JsonUtil.round3(player.getYRot()));
+            res.addProperty("pitch", JsonUtil.round3(player.getXRot()));
+            res.addProperty("health", player.getHealth());
+            res.addProperty("maxHealth", player.getMaxHealth());
+            res.addProperty("absorption", player.getAbsorptionAmount());
+            res.addProperty("armor", player.getArmorValue());
+            res.addProperty("food", player.getFoodData().getFoodLevel());
+            res.addProperty("saturation", JsonUtil.round3(player.getFoodData().getSaturationLevel()));
+            res.addProperty("xpLevel", player.experienceLevel);
+            res.addProperty("xpProgress", JsonUtil.round3(player.experienceProgress));
+            res.addProperty("airSupply", player.getAirSupply());
+            res.addProperty("onGround", player.onGround());
+            res.addProperty("sprinting", player.isSprinting());
+            res.addProperty("sneaking", player.isShiftKeyDown());
+            res.addProperty("swimming", player.isSwimming());
+            res.addProperty("flying", player.getAbilities().flying);
+            res.addProperty("creative", player.isCreative());
+            res.addProperty("spectator", player.isSpectator());
+            res.addProperty("pose", player.getPose().name());
+            if (mc.gameMode != null) {
+                res.addProperty("gameMode", mc.gameMode.getPlayerMode().getName());
             }
 
             JsonArray effects = new JsonArray();
-            for (class_1293 eff : player.method_6026()) {
+            for (MobEffectInstance eff : player.getActiveEffects()) {
                 JsonObject eo = new JsonObject();
-                eo.addProperty("effect", eff.method_5586());
-                eo.addProperty("amplifier", eff.method_5578());
-                eo.addProperty("durationTicks", eff.method_5584());
+                eo.addProperty("effect", eff.getDescriptionId());
+                eo.addProperty("amplifier", eff.getAmplifier());
+                eo.addProperty("durationTicks", eff.getDuration());
                 effects.add(eo);
             }
             res.add("effects", effects);
 
-            class_1661 inv = player.method_31548();
-            res.addProperty("selectedSlot", inv.method_67532());
-            res.add("mainHand", serializeItemStack(player.method_6047()));
-            res.add("offHand", serializeItemStack(player.method_6079()));
+            Inventory inv = player.getInventory();
+            res.addProperty("selectedSlot", inv.getSelectedSlot());
+            res.add("mainHand", serializeItemStack(player.getMainHandItem(), includeRawComponents));
+            res.add("offHand", serializeItemStack(player.getOffhandItem(), includeRawComponents));
 
             if (includeInventory) {
                 JsonArray slots = new JsonArray();
-                for (int i = 0; i < inv.method_5439(); i++) {
-                    class_1799 stack = inv.method_5438(i);
-                    if (!stack.method_7960()) {
-                        JsonObject sObj = serializeItemStack(stack);
+                for (int i = 0; i < inv.getContainerSize(); i++) {
+                    ItemStack stack = inv.getItem(i);
+                    if (!stack.isEmpty()) {
+                        JsonObject sObj = serializeItemStack(stack, includeRawComponents);
                         sObj.addProperty("slot", i);
                         slots.add(sObj);
                     }
@@ -367,57 +415,195 @@ public final class WorldScanner {
                 res.add("inventory", slots);
             }
 
-            res.addProperty("activeScreen", mc.field_1755 != null ? mc.field_1755.getClass().getName() : null);
+            res.addProperty("activeScreen", mc.screen != null ? mc.screen.getClass().getName() : null);
+            return res;
+        });
+    }
+
+        public JsonObject getCompactSnapshot(JsonObject args) {
+        double nearbyRadius = Math.min(64.0, Math.max(1.0, JsonUtil.getDouble(args, "nearbyRadius", 16.0)));
+        int maxEntities = Math.min(30, Math.max(0, JsonUtil.getInt(args, "maxEntities", 8)));
+        boolean includeInventory = JsonUtil.getBool(args, "includeInventory", false);
+
+        return dispatcher.call(() -> {
+            Minecraft mc = Minecraft.getInstance();
+            LocalPlayer player = mc.player;
+            ClientLevel level = mc.level;
+            JsonObject res = new JsonObject();
+            res.addProperty("ok", true);
+            res.addProperty("inWorld", level != null && player != null);
+            res.addProperty("fps", mc.getFps());
+            if (mc.screen != null) {
+                JsonObject gui = new JsonObject();
+                gui.addProperty("screenClass", mc.screen.getClass().getName());
+                if (mc.screen.getTitle() != null) {
+                    gui.addProperty("title", mc.screen.getTitle().getString());
+                }
+                res.add("gui", gui);
+            }
+
+            JsonObject world = new JsonObject();
+            world.addProperty("singleplayer", mc.isSingleplayer());
+            ServerData sd = mc.getCurrentServer();
+            if (sd != null) {
+                world.addProperty("serverIp", sd.ip);
+                world.addProperty("ping", sd.ping);
+            }
+            if (level != null) {
+                world.addProperty("dimension", level.dimension().identifier().toString());
+                world.addProperty("dayTime", level.getDayTime());
+                world.addProperty("raining", level.isRaining());
+                world.addProperty("thundering", level.isThundering());
+                world.addProperty("entityCount", level.getEntityCount());
+                world.addProperty("loadedChunks", level.getChunkSource().getLoadedChunksCount());
+            }
+            ClientPacketListener conn = mc.getConnection();
+            if (conn != null) {
+                world.addProperty("onlinePlayerCount", conn.getOnlinePlayers().size());
+            }
+            res.add("world", world);
+
+            if (player != null && level != null) {
+                JsonObject p = new JsonObject();
+                p.addProperty("name", player.getName().getString());
+                p.add("pos", JsonUtil.vec3(player.position()));
+                p.addProperty("yaw", JsonUtil.round3(player.getYRot()));
+                p.addProperty("pitch", JsonUtil.round3(player.getXRot()));
+                p.addProperty("health", JsonUtil.round3(player.getHealth()));
+                p.addProperty("maxHealth", JsonUtil.round3(player.getMaxHealth()));
+                p.addProperty("food", player.getFoodData().getFoodLevel());
+                p.addProperty("onGround", player.onGround());
+                p.addProperty("activeEffects", player.getActiveEffects().size());
+                Inventory inv = player.getInventory();
+                p.addProperty("selectedSlot", inv.getSelectedSlot());
+                p.add("mainHand", serializeItemStack(player.getMainHandItem(), false));
+                if (!player.getOffhandItem().isEmpty()) {
+                    p.add("offHand", serializeItemStack(player.getOffhandItem(), false));
+                }
+                if (includeInventory) {
+                    JsonArray slots = new JsonArray();
+                    for (int i = 0; i < inv.getContainerSize(); i++) {
+                        ItemStack stack = inv.getItem(i);
+                        if (!stack.isEmpty()) {
+                            JsonObject sObj = serializeItemStack(stack, false);
+                            sObj.addProperty("slot", i);
+                            slots.add(sObj);
+                        }
+                    }
+                    p.add("inventory", slots);
+                }
+                res.add("player", p);
+
+                if (mc.hitResult != null && mc.hitResult.getType() != HitResult.Type.MISS) {
+                    JsonObject target = new JsonObject();
+                    target.addProperty("type", mc.hitResult.getType().name().toLowerCase(Locale.ROOT));
+                    target.add("location", JsonUtil.vec3(mc.hitResult.getLocation()));
+                    if (mc.hitResult instanceof BlockHitResult bhr) {
+                        BlockPos bp = bhr.getBlockPos();
+                        target.add("blockPos", JsonUtil.blockPos(bp));
+                        target.addProperty("block", BuiltInRegistries.BLOCK.getKey(level.getBlockState(bp).getBlock()).toString());
+                        target.addProperty("face", bhr.getDirection().getName());
+                    } else if (mc.hitResult instanceof EntityHitResult ehr) {
+                        Entity te = ehr.getEntity();
+                        target.addProperty("entityId", te.getId());
+                        target.addProperty("entityType", BuiltInRegistries.ENTITY_TYPE.getKey(te.getType()).toString());
+                        target.addProperty("entityName", te.getName().getString());
+                    }
+                    res.add("crosshair", target);
+                }
+
+                if (maxEntities > 0) {
+                    double r2 = nearbyRadius * nearbyRadius;
+                    Vec3 pPos = player.position();
+                    List<Entity> matches = new ArrayList<>();
+                    for (Entity e : level.entitiesForRendering()) {
+                        if (e == player) continue;
+                        if (e.distanceToSqr(pPos) <= r2) {
+                            matches.add(e);
+                        }
+                    }
+                    matches.sort(Comparator.comparingDouble(e -> e.distanceToSqr(pPos)));
+                    JsonArray nearby = new JsonArray();
+                    int limit = Math.min(maxEntities, matches.size());
+                    for (int i = 0; i < limit; i++) {
+                        Entity e = matches.get(i);
+                        JsonObject eo = new JsonObject();
+                        eo.addProperty("id", e.getId());
+                        eo.addProperty("type", BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).toString());
+                        String eName = e.getName().getString();
+                        if (!eName.isEmpty()) eo.addProperty("name", eName);
+                        eo.addProperty("dist", JsonUtil.round3(Math.sqrt(e.distanceToSqr(pPos))));
+                        eo.add("pos", JsonUtil.vec3(e.position()));
+                        if (e instanceof LivingEntity le) {
+                            eo.addProperty("hp", JsonUtil.round3(le.getHealth()));
+                        }
+                        nearby.add(eo);
+                    }
+                    res.addProperty("nearbyEntityTotal", matches.size());
+                    res.add("nearbyEntities", nearby);
+                }
+            }
             return res;
         });
     }
 
     public JsonObject getWorldInfo(JsonObject args) {
+        boolean includePlayers = JsonUtil.getBool(args, "includePlayers", false);
+        int maxPlayers = Math.min(250, Math.max(0, JsonUtil.getInt(args, "maxPlayers", 20)));
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
-            class_638 level = mc.field_1687;
+            Minecraft mc = Minecraft.getInstance();
+            ClientLevel level = mc.level;
             JsonObject res = new JsonObject();
             res.addProperty("ok", true);
             res.addProperty("inWorld", level != null);
-            res.addProperty("activeScreen", mc.field_1755 != null ? mc.field_1755.getClass().getName() : null);
-            res.addProperty("fps", mc.method_47599());
-            res.addProperty("singleplayer", mc.method_47392());
+            res.addProperty("activeScreen", mc.screen != null ? mc.screen.getClass().getName() : null);
+            res.addProperty("fps", mc.getFps());
+            res.addProperty("singleplayer", mc.isSingleplayer());
 
-            class_642 sd = mc.method_1558();
+            ServerData sd = mc.getCurrentServer();
             if (sd != null) {
                 JsonObject srv = new JsonObject();
-                srv.addProperty("name", sd.field_3752);
-                srv.addProperty("ip", sd.field_3761);
-                srv.addProperty("ping", sd.field_3758);
+                srv.addProperty("name", sd.name);
+                srv.addProperty("ip", sd.ip);
+                srv.addProperty("ping", sd.ping);
                 res.add("server", srv);
             }
 
             if (level != null) {
-                res.addProperty("dimension", level.method_27983().method_29177().toString());
-                res.addProperty("gameTime", level.method_75260());
-                res.addProperty("dayTime", level.method_8532());
-                res.addProperty("raining", level.method_8419());
-                res.addProperty("thundering", level.method_8546());
-                res.addProperty("difficulty", level.method_8407().method_5460());
-                res.addProperty("minY", level.method_31607());
-                res.addProperty("maxY", level.method_31600());
-                res.addProperty("entityCount", level.method_18120());
-                res.addProperty("loadedChunks", level.method_2935().method_14151());
+                res.addProperty("dimension", level.dimension().identifier().toString());
+                res.addProperty("gameTime", level.getGameTime());
+                res.addProperty("dayTime", level.getDayTime());
+                res.addProperty("raining", level.isRaining());
+                res.addProperty("thundering", level.isThundering());
+                res.addProperty("difficulty", level.getDifficulty().getKey());
+                res.addProperty("minY", level.getMinY());
+                res.addProperty("maxY", level.getMaxY());
+                res.addProperty("entityCount", level.getEntityCount());
+                res.addProperty("loadedChunks", level.getChunkSource().getLoadedChunksCount());
             }
 
-            class_634 conn = mc.method_1562();
+            ClientPacketListener conn = mc.getConnection();
             if (conn != null) {
-                JsonArray online = new JsonArray();
-                for (class_640 pi : conn.method_2880()) {
-                    JsonObject po = new JsonObject();
-                    po.addProperty("name", pi.method_2966().name());
-                    po.addProperty("uuid", pi.method_2966().id().toString());
-                    po.addProperty("latency", pi.method_2959());
-                    po.addProperty("gameMode", pi.method_2958() != null ? pi.method_2958().method_8381() : "unknown");
-                    online.add(po);
+                var allPlayers = conn.getOnlinePlayers();
+                res.addProperty("onlinePlayerCount", allPlayers.size());
+                if (includePlayers && maxPlayers > 0) {
+                    JsonArray online = new JsonArray();
+                    int added = 0;
+                    for (PlayerInfo pi : allPlayers) {
+                        if (added >= maxPlayers) break;
+                        JsonObject po = new JsonObject();
+                        po.addProperty("name", pi.getProfile().name());
+                        po.addProperty("uuid", pi.getProfile().id().toString());
+                        po.addProperty("latency", pi.getLatency());
+                        po.addProperty("gameMode", pi.getGameMode() != null ? pi.getGameMode().getName() : "unknown");
+                        online.add(po);
+                        added++;
+                    }
+                    res.add("onlinePlayers", online);
+                    if (allPlayers.size() > added) {
+                        res.addProperty("onlinePlayersTruncated", true);
+                    }
                 }
-                res.addProperty("onlinePlayerCount", online.size());
-                res.add("onlinePlayers", online);
             }
             return res;
         });
@@ -428,18 +614,18 @@ public final class WorldScanner {
         int topN = Math.min(50, Math.max(1, JsonUtil.getInt(args, "topN", 15)));
 
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
-            class_638 level = mc.field_1687;
-            class_746 player = mc.field_1724;
+            Minecraft mc = Minecraft.getInstance();
+            ClientLevel level = mc.level;
+            LocalPlayer player = mc.player;
             if (level == null || player == null) return JsonUtil.error("Not in a world.");
 
-            int pcx = player.method_24515().method_10263() >> 4;
-            int pcz = player.method_24515().method_10260() >> 4;
+            int pcx = player.blockPosition().getX() >> 4;
+            int pcz = player.blockPosition().getZ() >> 4;
 
             Map<Long, Integer> entityPerChunk = new HashMap<>();
-            for (class_1297 e : level.method_18112()) {
-                int cx = e.method_24515().method_10263() >> 4;
-                int cz = e.method_24515().method_10260() >> 4;
+            for (Entity e : level.entitiesForRendering()) {
+                int cx = e.blockPosition().getX() >> 4;
+                int cz = e.blockPosition().getZ() >> 4;
                 long key = (((long) cx) << 32) | (cz & 0xffffffffL);
                 entityPerChunk.merge(key, 1, Integer::sum);
             }
@@ -452,10 +638,10 @@ public final class WorldScanner {
                 for (int dz = -chunkRadius; dz <= chunkRadius; dz++) {
                     int cx = pcx + dx;
                     int cz = pcz + dz;
-                    class_2818 chunk = level.method_2935().method_21730(cx, cz);
+                    LevelChunk chunk = level.getChunkSource().getChunkNow(cx, cz);
                     if (chunk == null) continue;
                     loadedInArea++;
-                    int beCount = chunk.method_12214().size();
+                    int beCount = chunk.getBlockEntities().size();
                     totalBlockEntities += beCount;
                     long key = (((long) cx) << 32) | (cz & 0xffffffffL);
                     int entCount = entityPerChunk.getOrDefault(key, 0);
@@ -483,85 +669,217 @@ public final class WorldScanner {
             res.addProperty("playerChunkZ", pcz);
             res.addProperty("chunkRadius", chunkRadius);
             res.addProperty("loadedChunksInArea", loadedInArea);
-            res.addProperty("totalLoadedChunks", level.method_2935().method_14151());
+            res.addProperty("totalLoadedChunks", level.getChunkSource().getLoadedChunksCount());
             res.addProperty("totalBlockEntitiesInArea", totalBlockEntities);
-            res.addProperty("totalEntities", level.method_18120());
+            res.addProperty("totalEntities", level.getEntityCount());
             res.add("hotspots", hotspots);
             return res;
         });
     }
 
-    public static JsonObject serializeItemStack(class_1799 stack) {
+    public static JsonObject serializeItemStack(ItemStack stack) {
+        return serializeItemStack(stack, false);
+    }
+
+    public static JsonObject serializeItemStack(ItemStack stack, boolean includeRawComponents) {
         JsonObject o = new JsonObject();
-        if (stack == null || stack.method_7960()) {
+        if (stack == null || stack.isEmpty()) {
             o.addProperty("empty", true);
             return o;
         }
         o.addProperty("empty", false);
-        o.addProperty("id", String.valueOf(class_7923.field_41178.method_10221(stack.method_7909())));
-        o.addProperty("count", stack.method_7947());
-        o.addProperty("maxStackSize", stack.method_7914());
-        o.addProperty("name", stack.method_7964().getString());
-        if (stack.method_7963()) {
-            o.addProperty("damage", stack.method_7919());
-            o.addProperty("maxDamage", stack.method_7936());
+        o.addProperty("id", String.valueOf(BuiltInRegistries.ITEM.getKey(stack.getItem())));
+        o.addProperty("count", stack.getCount());
+        o.addProperty("maxStackSize", stack.getMaxStackSize());
+        o.addProperty("name", stack.getHoverName().getString());
+        if (stack.isDamageableItem()) {
+            o.addProperty("damage", stack.getDamageValue());
+            o.addProperty("maxDamage", stack.getMaxDamage());
         }
-        if (!stack.method_57380().method_57848()) {
-            o.addProperty("componentsPatch", JsonUtil.truncate(stack.method_57380().toString(), 400));
+        if (!stack.getComponentsPatch().isEmpty()) {
+            o.addProperty("hasCustomComponents", true);
+            if (includeRawComponents) {
+                o.addProperty("componentsPatch", JsonUtil.truncate(stack.getComponentsPatch().toString(), 400));
+            }
         }
         return o;
     }
 
-    private static JsonObject serializeEntity(class_1297 e, double dist, String typeId, String displayName) {
+    public JsonObject getAgentContext(JsonObject args) {
+        double entityRadius = Math.min(128.0, Math.max(4.0, JsonUtil.getDouble(args, "entityRadius", 32.0)));
+        int maxEntities = Math.min(50, Math.max(0, JsonUtil.getInt(args, "maxEntities", 12)));
+        double rayDistance = Math.min(64.0, Math.max(1.0, JsonUtil.getDouble(args, "raycastDistance", 16.0)));
+        boolean includeHotbar = JsonUtil.getBool(args, "includeHotbar", true);
+
+        return dispatcher.call(() -> {
+            Minecraft mc = Minecraft.getInstance();
+            ClientLevel level = mc.level;
+            LocalPlayer player = mc.player;
+            JsonObject res = new JsonObject();
+            res.addProperty("ok", true);
+            res.addProperty("inWorld", level != null && player != null);
+            res.addProperty("fps", mc.getFps());
+            res.addProperty("windowFocused", mc.isWindowActive());
+
+            JsonObject gui = new JsonObject();
+            gui.addProperty("hasScreen", mc.screen != null);
+            if (mc.screen != null) {
+                gui.addProperty("screenClass", mc.screen.getClass().getSimpleName());
+                gui.addProperty("title", mc.screen.getTitle().getString());
+            }
+            res.add("gui", gui);
+
+            if (level == null || player == null) {
+                return res;
+            }
+
+            JsonObject world = new JsonObject();
+            world.addProperty("dimension", level.dimension().identifier().toString());
+            world.addProperty("dayTime", level.getDayTime());
+            world.addProperty("raining", level.isRaining());
+            world.addProperty("thundering", level.isThundering());
+            world.addProperty("difficulty", level.getDifficulty().getKey());
+            world.addProperty("loadedChunks", level.getChunkSource().getLoadedChunksCount());
+            world.addProperty("entityCount", level.getEntityCount());
+            ClientPacketListener conn = mc.getConnection();
+            if (conn != null) {
+                world.addProperty("onlinePlayerCount", conn.getOnlinePlayers().size());
+            }
+            res.add("world", world);
+
+            JsonObject pObj = new JsonObject();
+            pObj.addProperty("name", player.getName().getString());
+            pObj.add("pos", JsonUtil.vec3(player.position()));
+            pObj.addProperty("yaw", JsonUtil.round3(player.getYRot()));
+            pObj.addProperty("pitch", JsonUtil.round3(player.getXRot()));
+            pObj.addProperty("health", player.getHealth());
+            pObj.addProperty("maxHealth", player.getMaxHealth());
+            pObj.addProperty("food", player.getFoodData().getFoodLevel());
+            pObj.addProperty("onGround", player.onGround());
+            if (mc.gameMode != null) {
+                pObj.addProperty("gameMode", mc.gameMode.getPlayerMode().getName());
+            }
+            Inventory inv = player.getInventory();
+            pObj.addProperty("selectedSlot", inv.getSelectedSlot());
+            pObj.add("mainHand", serializeItemStack(player.getMainHandItem(), false));
+            pObj.add("offHand", serializeItemStack(player.getOffhandItem(), false));
+            if (includeHotbar) {
+                JsonArray hotbar = new JsonArray();
+                for (int i = 0; i < 9; i++) {
+                    ItemStack st = inv.getItem(i);
+                    if (!st.isEmpty()) {
+                        JsonObject so = serializeItemStack(st, false);
+                        so.addProperty("slot", i);
+                        hotbar.add(so);
+                    }
+                }
+                pObj.add("hotbar", hotbar);
+            }
+            res.add("player", pObj);
+
+            // Compact crosshair raycast in the same frame
+            Vec3 eye = player.getEyePosition(1.0f);
+            Vec3 look = player.getViewVector(1.0f);
+            Vec3 end = eye.add(look.scale(rayDistance));
+            BlockHitResult blockHit = level.clip(new ClipContext(eye, end, ClipContext.Block.OUTLINE, ClipContext.Fluid.NONE, player));
+            JsonObject ray = new JsonObject();
+            ray.addProperty("hitType", blockHit.getType().name());
+            if (blockHit.getType() == HitResult.Type.BLOCK) {
+                BlockPos bp = blockHit.getBlockPos();
+                BlockState bs = level.getBlockState(bp);
+                ray.add("blockPos", JsonUtil.blockPos(bp));
+                ray.addProperty("blockId", String.valueOf(BuiltInRegistries.BLOCK.getKey(bs.getBlock())));
+                ray.addProperty("distance", JsonUtil.round3(eye.distanceTo(blockHit.getLocation())));
+                ray.addProperty("face", blockHit.getDirection().getName());
+            }
+            res.add("lookingAt", ray);
+
+            // Closest entities within entityRadius
+            if (maxEntities > 0) {
+                Vec3 origin = player.position();
+                double rSq = entityRadius * entityRadius;
+                List<EntityDist> matches = new ArrayList<>();
+                for (Entity e : level.entitiesForRendering()) {
+                    if (e == player) continue;
+                    double dSq = e.position().distanceToSqr(origin);
+                    if (dSq > rSq) continue;
+                    String typeId = String.valueOf(BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()));
+                    String dName = e.getDisplayName() != null ? e.getDisplayName().getString() : e.getName().getString();
+                    matches.add(new EntityDist(e, Math.sqrt(dSq), typeId, dName));
+                }
+                matches.sort(Comparator.comparingDouble(EntityDist::distance));
+                JsonArray nearby = new JsonArray();
+                int lim = Math.min(matches.size(), maxEntities);
+                for (int i = 0; i < lim; i++) {
+                    EntityDist ed = matches.get(i);
+                    JsonObject eo = new JsonObject();
+                    eo.addProperty("id", ed.entity().getId());
+                    eo.addProperty("type", ed.typeId());
+                    eo.addProperty("name", ed.displayName());
+                    eo.addProperty("distance", JsonUtil.round3(ed.distance()));
+                    eo.add("pos", JsonUtil.vec3(ed.entity().position()));
+                    nearby.add(eo);
+                }
+                JsonObject entSummary = new JsonObject();
+                entSummary.addProperty("radius", entityRadius);
+                entSummary.addProperty("totalInRadius", matches.size());
+                entSummary.add("closest", nearby);
+                res.add("nearbyEntities", entSummary);
+            }
+            return res;
+        });
+    }
+
+    private static JsonObject serializeEntity(Entity e, double dist, String typeId, String displayName) {
         JsonObject o = new JsonObject();
-        o.addProperty("id", e.method_5628());
-        o.addProperty("uuid", e.method_5845());
+        o.addProperty("id", e.getId());
+        o.addProperty("uuid", e.getStringUUID());
         o.addProperty("type", typeId);
         o.addProperty("class", e.getClass().getName());
         o.addProperty("name", displayName);
         o.addProperty("distance", JsonUtil.round3(dist));
-        o.add("pos", JsonUtil.vec3(e.method_73189()));
-        o.add("velocity", JsonUtil.vec3(e.method_18798()));
-        o.add("boundingBox", JsonUtil.aabb(e.method_5829()));
-        o.addProperty("yaw", JsonUtil.round3(e.method_36454()));
-        o.addProperty("pitch", JsonUtil.round3(e.method_36455()));
-        o.addProperty("onGround", e.method_24828());
-        o.addProperty("pose", e.method_18376().name());
+        o.add("pos", JsonUtil.vec3(e.position()));
+        o.add("velocity", JsonUtil.vec3(e.getDeltaMovement()));
+        o.add("boundingBox", JsonUtil.aabb(e.getBoundingBox()));
+        o.addProperty("yaw", JsonUtil.round3(e.getYRot()));
+        o.addProperty("pitch", JsonUtil.round3(e.getXRot()));
+        o.addProperty("onGround", e.onGround());
+        o.addProperty("pose", e.getPose().name());
 
-        if (e instanceof class_1309 le) {
-            o.addProperty("health", le.method_6032());
-            o.addProperty("maxHealth", le.method_6063());
-            o.addProperty("armor", le.method_6096());
-            o.add("mainHand", serializeItemStack(le.method_6047()));
+        if (e instanceof LivingEntity le) {
+            o.addProperty("health", le.getHealth());
+            o.addProperty("maxHealth", le.getMaxHealth());
+            o.addProperty("armor", le.getArmorValue());
+            o.add("mainHand", serializeItemStack(le.getMainHandItem()));
         }
-        if (e instanceof class_1542 ie) {
-            o.add("item", serializeItemStack(ie.method_6983()));
+        if (e instanceof ItemEntity ie) {
+            o.add("item", serializeItemStack(ie.getItem()));
         }
-        if (e instanceof class_1657 p) {
-            o.addProperty("playerName", p.method_5477().getString());
+        if (e instanceof Player p) {
+            o.addProperty("playerName", p.getName().getString());
         }
         return o;
     }
 
-    private static JsonObject serializeBlock(class_638 level, class_2338 pos, class_2680 state, class_2586 be, boolean includeBeNbt) {
+    private static JsonObject serializeBlock(ClientLevel level, BlockPos pos, BlockState state, BlockEntity be, boolean includeBeNbt) {
         JsonObject o = new JsonObject();
         o.add("pos", JsonUtil.blockPos(pos));
-        o.addProperty("id", String.valueOf(class_7923.field_41175.method_10221(state.method_26204())));
-        if (!state.method_28501().isEmpty()) {
+        o.addProperty("id", String.valueOf(BuiltInRegistries.BLOCK.getKey(state.getBlock())));
+        if (!state.getProperties().isEmpty()) {
             JsonObject props = new JsonObject();
-            for (class_2769<?> p : state.method_28501()) {
-                props.addProperty(p.method_11899(), String.valueOf(state.method_11654(p)));
+            for (Property<?> p : state.getProperties()) {
+                props.addProperty(p.getName(), String.valueOf(state.getValue(p)));
             }
             o.add("properties", props);
         }
         if (be != null) {
             o.addProperty("hasBlockEntity", true);
-            o.addProperty("blockEntityType", String.valueOf(class_7923.field_41181.method_10221(be.method_11017())));
+            o.addProperty("blockEntityType", String.valueOf(BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(be.getType())));
             o.addProperty("blockEntityClass", be.getClass().getName());
             if (includeBeNbt) {
                 try {
-                    class_2487 tag = be.method_16887(level.method_30349());
-                    if (tag != null && !tag.method_33133()) {
+                    CompoundTag tag = be.getUpdateTag(level.registryAccess());
+                    if (tag != null && !tag.isEmpty()) {
                         o.addProperty("nbt", JsonUtil.truncate(tag.toString(), 600));
                     }
                 } catch (Throwable ignored) {}
@@ -570,5 +888,5 @@ public final class WorldScanner {
         return o;
     }
 
-    private record EntityDist(class_1297 entity, double distance, String typeId, String displayName) {}
+    private record EntityDist(Entity entity, double distance, String typeId, String displayName) {}
 }

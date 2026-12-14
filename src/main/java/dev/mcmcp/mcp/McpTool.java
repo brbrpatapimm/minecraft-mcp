@@ -9,13 +9,47 @@ public record McpTool(
         String name,
         String description,
         JsonObject inputSchema,
-        Function<JsonObject, JsonElement> handler
+        Function<JsonObject, JsonElement> handler,
+        Annotations annotations
 ) {
+    public record Annotations(
+            boolean readOnlyHint,
+            boolean destructiveHint,
+            boolean idempotentHint,
+            boolean openWorldHint
+    ) {
+        public static final Annotations READ_ONLY = new Annotations(true, false, true, false);
+        public static final Annotations LOCAL_STATE = new Annotations(false, false, true, false);
+        public static final Annotations WORLD_ACTION = new Annotations(false, true, false, true);
+        public static final Annotations SCRIPT_ACTION = new Annotations(false, true, false, false);
+
+        public JsonObject toJson() {
+            JsonObject o = new JsonObject();
+            o.addProperty("readOnlyHint", readOnlyHint);
+            o.addProperty("destructiveHint", destructiveHint);
+            o.addProperty("idempotentHint", idempotentHint);
+            o.addProperty("openWorldHint", openWorldHint);
+            return o;
+        }
+    }
+
+    public McpTool(
+            String name,
+            String description,
+            JsonObject inputSchema,
+            Function<JsonObject, JsonElement> handler
+    ) {
+        this(name, description, inputSchema, handler, Annotations.READ_ONLY);
+    }
+
     public JsonObject toDescriptor() {
         JsonObject obj = new JsonObject();
         obj.addProperty("name", name);
         obj.addProperty("description", description);
         obj.add("inputSchema", inputSchema);
+        if (annotations != null) {
+            obj.add("annotations", annotations.toJson());
+        }
         return obj;
     }
 }

@@ -1,11 +1,12 @@
 package dev.mcmcp.core;
 
+import net.minecraft.client.Minecraft;
+
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
-import net.minecraft.class_310;
 
 public final class MainThreadDispatcher {
     private final int defaultTimeoutMs;
@@ -19,16 +20,19 @@ public final class MainThreadDispatcher {
     }
 
     public <T> T call(Supplier<T> task, long timeoutMs) {
-        class_310 mc = class_310.method_1551();
+        Minecraft mc = Minecraft.getInstance();
         if (mc == null) {
             throw new IllegalStateException("Minecraft client instance is not initialized yet.");
         }
-        if (mc.method_18854()) {
+        if (mc.isSameThread()) {
             return task.get();
         }
 
         CompletableFuture<T> future = new CompletableFuture<>();
         mc.execute(() -> {
+            if (future.isCancelled()) {
+                return;
+            }
             try {
                 future.complete(task.get());
             } catch (Throwable t) {

@@ -7,16 +7,17 @@ import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.SafetyGuard;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.fabricmc.fabric.api.client.rendering.v1.world.WorldRenderEvents;
-import net.minecraft.class_12178;
-import net.minecraft.class_12179;
-import net.minecraft.class_12180;
-import net.minecraft.class_12187;
-import net.minecraft.class_238;
-import net.minecraft.class_243;
-import net.minecraft.class_2960;
-import net.minecraft.class_310;
-import net.minecraft.class_332;
-import net.minecraft.class_9779;
+import net.minecraft.client.DeltaTracker;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.GuiGraphics;
+import net.minecraft.gizmos.GizmoProperties;
+import net.minecraft.gizmos.GizmoStyle;
+import net.minecraft.gizmos.Gizmos;
+import net.minecraft.gizmos.TextGizmo;
+import net.minecraft.resources.Identifier;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
+
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -61,7 +62,7 @@ public final class VisualOverlayRenderer {
     public void register() {
         WorldRenderEvents.END_EXTRACTION.register(ctx -> render3DOverlays());
         HudElementRegistry.addLast(
-                class_2960.method_60655("mcmcp", "debug_hud"),
+                Identifier.fromNamespaceAndPath("mcmcp", "debug_hud"),
                 this::renderHud
         );
     }
@@ -168,68 +169,54 @@ public final class VisualOverlayRenderer {
         pruneExpired();
         if (shapes.isEmpty()) return;
 
-        class_310 mc = class_310.method_1551();
-        if (mc.field_1687 == null || mc.field_1769 == null) return;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null || mc.levelRenderer == null) return;
 
-        try (class_12180.class_12181 ignored = mc.field_1769.method_75414()) {
+        try (Gizmos.TemporaryCollection ignored = mc.levelRenderer.collectPerFrameGizmos()) {
             for (ShapeOverlay s : shapes.values()) {
-                class_12178 props = switch (s.type()) {
+                GizmoProperties props = switch (s.type()) {
                     case BOX -> {
-                        class_238 box = new class_238(
+                        AABB box = new AABB(
                                 Math.min(s.x1(), s.x2()), Math.min(s.y1(), s.y2()), Math.min(s.z1(), s.z2()),
                                 Math.max(s.x1(), s.x2()), Math.max(s.y1(), s.y2()), Math.max(s.z1(), s.z2())
                         );
-                        class_12179 style = (s.fillColor() >>> 24) > 0
-                                ? class_12179.method_75537(s.argbColor(), s.width(), s.fillColor())
-                                : class_12179.method_75536(s.argbColor(), s.width());
-                        yield class_12180.method_75541(box, style);
+                        GizmoStyle style = (s.fillColor() >>> 24) > 0
+                                ? GizmoStyle.strokeAndFill(s.argbColor(), s.width(), s.fillColor())
+                                : GizmoStyle.stroke(s.argbColor(), s.width());
+                        yield Gizmos.cuboid(box, style);
                     }
-                    case LINE -> class_12180.method_75546(new class_243(s.x1(), s.y1(), s.z1()), new class_243(s.x2(), s.y2(), s.z2()), s.argbColor(), s.width());
-                    case ARROW -> class_12180.method_75556(new class_243(s.x1(), s.y1(), s.z1()), new class_243(s.x2(), s.y2(), s.z2()), s.argbColor(), s.width());
-                    case POINT -> class_12180.method_75544(new class_243(s.x1(), s.y1(), s.z1()), s.argbColor(), Math.max(4.0f, s.width() * 3.0f));
-                    case TEXT3D -> class_12180.method_75551(
+                    case LINE -> Gizmos.line(new Vec3(s.x1(), s.y1(), s.z1()), new Vec3(s.x2(), s.y2(), s.z2()), s.argbColor(), s.width());
+                    case ARROW -> Gizmos.arrow(new Vec3(s.x1(), s.y1(), s.z1()), new Vec3(s.x2(), s.y2(), s.z2()), s.argbColor(), s.width());
+                    case POINT -> Gizmos.point(new Vec3(s.x1(), s.y1(), s.z1()), s.argbColor(), Math.max(4.0f, s.width() * 3.0f));
+                    case TEXT3D -> Gizmos.billboardText(
                             s.text().isEmpty() ? s.id() : s.text(),
-                            new class_243(s.x1(), s.y1(), s.z1()),
-                            class_12187.class_12188.method_75566(s.argbColor()).method_75565(Math.max(0.2f, s.width() * 0.25f))
+                            new Vec3(s.x1(), s.y1(), s.z1()),
+                            TextGizmo.Style.forColorAndCentered(s.argbColor()).withScale(Math.max(0.2f, s.width() * 0.25f))
                     );
                 };
                 if (props != null && s.alwaysOnTop()) {
-                    props.method_75533();
+                    props.setAlwaysOnTop();
                 }
             }
         } catch (Throwable ignored) {
         }
     }
 
-    private void renderHud(class_332 graphics, class_9779 deltaTracker) {
-        class_310 mc = class_310.method_1551();
-        if (mc.field_1772 == null || mc.field_1690.field_1842) return;
+    private void renderHud(GuiGraphics graphics, DeltaTracker deltaTracker) {
+        if (hudLines.isEmpty()) return;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.font == null || mc.options.hideGui) return;
         pruneExpired();
+        if (hudLines.isEmpty()) return;
 
-        int y = 6;
-        if (config.showHudStatus) {
-            boolean killed = safetyGuard.isKillSwitchActive();
-            int scripts = activeScriptCountSupplier.getAsInt();
-            String badge = killed
-                    ? "MCP :" + config.port + " [KILLED]"
-                    : "MCP :" + config.port + (scripts > 0 ? " | Scripts:" + scripts : "") + (shapes.isEmpty() ? "" : " | 3D:" + shapes.size());
-            int bg = killed ? 0xAA661111 : 0x8811161F;
-            int fg = killed ? 0xFFFF6B6B : 0xFF5CE1E6;
-            int w = mc.field_1772.method_1727(badge);
-            graphics.method_25294(4, y - 2, 4 + w + 8, y + 10, bg);
-            graphics.method_51433(mc.field_1772, badge, 8, y, fg, true);
-            y += 14;
-        }
-
-        if (!hudLines.isEmpty()) {
-            List<HudEntry> entries = new ArrayList<>(hudLines.values());
-            for (HudEntry h : entries) {
-                if (h.text() == null || h.text().isEmpty()) continue;
-                int w = mc.field_1772.method_1727(h.text());
-                graphics.method_25294(4, y - 2, 4 + w + 8, y + 10, 0x880B0F17);
-                graphics.method_51433(mc.field_1772, h.text(), 8, y, h.argbColor(), true);
-                y += 12;
-            }
+        int y = 20;
+        List<HudEntry> entries = new ArrayList<>(hudLines.values());
+        for (HudEntry h : entries) {
+            if (h.text() == null || h.text().isEmpty()) continue;
+            int w = mc.font.width(h.text());
+            graphics.fill(4, y - 2, 4 + w + 8, y + 10, 0x880B0F17);
+            graphics.drawString(mc.font, h.text(), 8, y, h.argbColor(), true);
+            y += 12;
         }
     }
 

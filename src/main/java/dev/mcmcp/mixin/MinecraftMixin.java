@@ -1,10 +1,10 @@
 package dev.mcmcp.mixin;
 
-import net.minecraft.class_310;
+import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.gen.Invoker;
 
-@Mixin(class_310.class)
+@Mixin(Minecraft.class)
 public interface MinecraftMixin {
     @Invoker("startAttack")
     boolean mcmcp$startAttack();

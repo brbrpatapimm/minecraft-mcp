@@ -4,6 +4,11 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.MainThreadDispatcher;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.world.entity.Entity;
+
 import java.lang.management.GarbageCollectorMXBean;
 import java.lang.management.ManagementFactory;
 import java.lang.management.MemoryMXBean;
@@ -11,10 +16,6 @@ import java.lang.management.MemoryUsage;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
-import net.minecraft.class_1297;
-import net.minecraft.class_310;
-import net.minecraft.class_638;
-import net.minecraft.class_7923;
 
 public final class MetricsProfiler {
     private static final int FRAME_HISTORY = 240;
@@ -44,10 +45,10 @@ public final class MetricsProfiler {
 
     public JsonObject getMetrics(JsonObject args) {
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
+            Minecraft mc = Minecraft.getInstance();
             JsonObject res = new JsonObject();
             res.addProperty("ok", true);
-            res.addProperty("fps", mc.method_47599());
+            res.addProperty("fps", mc.getFps());
 
             // Frame-time percentiles
             JsonObject ft = new JsonObject();
@@ -92,14 +93,14 @@ public final class MetricsProfiler {
             res.add("jvm", jvm);
 
             // World entity breakdown
-            class_638 level = mc.field_1687;
+            ClientLevel level = mc.level;
             if (level != null) {
                 JsonObject world = new JsonObject();
-                world.addProperty("loadedChunks", level.method_2935().method_14151());
-                world.addProperty("entityCount", level.method_18120());
+                world.addProperty("loadedChunks", level.getChunkSource().getLoadedChunksCount());
+                world.addProperty("entityCount", level.getEntityCount());
                 Map<String, Integer> byType = new HashMap<>();
-                for (class_1297 e : level.method_18112()) {
-                    String id = String.valueOf(class_7923.field_41177.method_10221(e.method_5864()));
+                for (Entity e : level.entitiesForRendering()) {
+                    String id = String.valueOf(BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()));
                     byType.merge(id, 1, Integer::sum);
                 }
                 JsonObject topEntities = new JsonObject();

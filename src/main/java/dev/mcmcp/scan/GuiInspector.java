@@ -4,15 +4,16 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.MainThreadDispatcher;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.components.AbstractWidget;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.components.events.GuiEventListener;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.Slot;
+
 import java.util.List;
-import net.minecraft.class_1703;
-import net.minecraft.class_1735;
-import net.minecraft.class_310;
-import net.minecraft.class_339;
-import net.minecraft.class_342;
-import net.minecraft.class_364;
-import net.minecraft.class_437;
-import net.minecraft.class_465;
 
 public final class GuiInspector {
     private final MainThreadDispatcher dispatcher;
@@ -25,13 +26,13 @@ public final class GuiInspector {
         boolean includeEmptySlots = JsonUtil.getBool(args, "includeEmptySlots", false);
 
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
-            class_437 screen = mc.field_1755;
+            Minecraft mc = Minecraft.getInstance();
+            Screen screen = mc.screen;
             JsonObject res = new JsonObject();
             res.addProperty("ok", true);
-            res.addProperty("windowWidth", mc.method_22683().method_4486());
-            res.addProperty("windowHeight", mc.method_22683().method_4502());
-            res.addProperty("guiScale", mc.method_22683().method_4495());
+            res.addProperty("windowWidth", mc.getWindow().getGuiScaledWidth());
+            res.addProperty("windowHeight", mc.getWindow().getGuiScaledHeight());
+            res.addProperty("guiScale", mc.getWindow().getGuiScale());
 
             if (screen == null) {
                 res.addProperty("hasScreen", false);
@@ -41,31 +42,31 @@ public final class GuiInspector {
             res.addProperty("hasScreen", true);
             res.addProperty("class", screen.getClass().getName());
             res.addProperty("simpleName", screen.getClass().getSimpleName());
-            res.addProperty("title", screen.method_25440() != null ? screen.method_25440().getString() : "");
-            res.addProperty("width", screen.field_22789);
-            res.addProperty("height", screen.field_22790);
+            res.addProperty("title", screen.getTitle() != null ? screen.getTitle().getString() : "");
+            res.addProperty("width", screen.width);
+            res.addProperty("height", screen.height);
 
             JsonArray widgets = new JsonArray();
-            List<? extends class_364> children = screen.method_25396();
+            List<? extends GuiEventListener> children = screen.children();
             for (int i = 0; i < children.size(); i++) {
-                class_364 child = children.get(i);
+                GuiEventListener child = children.get(i);
                 JsonObject w = new JsonObject();
                 w.addProperty("index", i);
                 w.addProperty("class", child.getClass().getName());
                 w.addProperty("simpleName", child.getClass().getSimpleName());
-                w.addProperty("focused", child.method_25370());
+                w.addProperty("focused", child.isFocused());
 
-                if (child instanceof class_339 aw) {
+                if (child instanceof AbstractWidget aw) {
                     w.addProperty("isWidget", true);
-                    w.addProperty("message", aw.method_25369() != null ? aw.method_25369().getString() : "");
-                    w.addProperty("x", aw.method_46426());
-                    w.addProperty("y", aw.method_46427());
-                    w.addProperty("width", aw.method_25368());
-                    w.addProperty("height", aw.method_25364());
-                    w.addProperty("active", aw.field_22763);
-                    w.addProperty("visible", aw.field_22764);
-                    if (aw instanceof class_342 eb) {
-                        w.addProperty("editBoxValue", eb.method_1882());
+                    w.addProperty("message", aw.getMessage() != null ? aw.getMessage().getString() : "");
+                    w.addProperty("x", aw.getX());
+                    w.addProperty("y", aw.getY());
+                    w.addProperty("width", aw.getWidth());
+                    w.addProperty("height", aw.getHeight());
+                    w.addProperty("active", aw.active);
+                    w.addProperty("visible", aw.visible);
+                    if (aw instanceof EditBox eb) {
+                        w.addProperty("editBoxValue", eb.getValue());
                     }
                 } else {
                     w.addProperty("isWidget", false);
@@ -74,25 +75,25 @@ public final class GuiInspector {
             }
             res.add("widgets", widgets);
 
-            if (screen instanceof class_465<?> containerScreen) {
-                class_1703 menu = containerScreen.method_17577();
+            if (screen instanceof AbstractContainerScreen<?> containerScreen) {
+                AbstractContainerMenu menu = containerScreen.getMenu();
                 JsonObject container = new JsonObject();
-                container.addProperty("containerId", menu.field_7763);
+                container.addProperty("containerId", menu.containerId);
                 container.addProperty("menuClass", menu.getClass().getName());
-                container.addProperty("slotCount", menu.field_7761.size());
-                container.add("carried", WorldScanner.serializeItemStack(menu.method_34255()));
+                container.addProperty("slotCount", menu.slots.size());
+                container.add("carried", WorldScanner.serializeItemStack(menu.getCarried()));
 
                 JsonArray slotsArr = new JsonArray();
-                for (int i = 0; i < menu.field_7761.size(); i++) {
-                    class_1735 slot = menu.field_7761.get(i);
-                    if (!includeEmptySlots && !slot.method_7681()) continue;
+                for (int i = 0; i < menu.slots.size(); i++) {
+                    Slot slot = menu.slots.get(i);
+                    if (!includeEmptySlots && !slot.hasItem()) continue;
                     JsonObject so = new JsonObject();
                     so.addProperty("index", i);
-                    so.addProperty("containerSlot", slot.method_34266());
-                    so.addProperty("x", slot.field_7873);
-                    so.addProperty("y", slot.field_7872);
-                    so.addProperty("active", slot.method_7682());
-                    so.add("item", WorldScanner.serializeItemStack(slot.method_7677()));
+                    so.addProperty("containerSlot", slot.getContainerSlot());
+                    so.addProperty("x", slot.x);
+                    so.addProperty("y", slot.y);
+                    so.addProperty("active", slot.isActive());
+                    so.add("item", WorldScanner.serializeItemStack(slot.getItem()));
                     slotsArr.add(so);
                 }
                 container.add("slots", slotsArr);

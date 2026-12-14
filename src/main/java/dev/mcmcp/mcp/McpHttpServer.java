@@ -14,14 +14,22 @@ import dev.mcmcp.core.SafetyGuard;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -29,12 +37,38 @@ public final class McpHttpServer {
     private static final Logger LOGGER = LoggerFactory.getLogger("mcmcp");
     private static final String PROTOCOL_VERSION = "2025-03-26";
     private static final String SERVER_NAME = "minecraft-universal-mcp";
-    private static final String SERVER_VERSION = "1.0.0";
+    private static final String SERVER_VERSION = "1.2.0";
+    public static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
+    private static final int MAX_SESSIONS = 128;
+    private static final long SESSION_TTL_MS = 3_600_000L;
 
     private final McpConfig config;
     private final SafetyGuard safetyGuard;
     private final Map<String, McpTool> tools = new ConcurrentHashMap<>();
+    private final Map<String, McpResource> resources = new ConcurrentHashMap<>();
+    private final Map<String, McpPrompt> prompts = new ConcurrentHashMap<>();
     private final Map<String, Long> sessions = new ConcurrentHashMap<>();
+
+    public record McpResource(String uri, String name, String description, String mimeType, Supplier<String> reader) {
+        public JsonObject toDescriptor() {
+            JsonObject o = new JsonObject();
+            o.addProperty("uri", uri);
+            o.addProperty("name", name);
+            o.addProperty("description", description);
+            o.addProperty("mimeType", mimeType);
+            return o;
+        }
+    }
+
+    public record McpPrompt(String name, String description, JsonArray arguments, Function<JsonObject, JsonArray> messagesBuilder) {
+        public JsonObject toDescriptor() {
+            JsonObject o = new JsonObject();
+            o.addProperty("name", name);
+            o.addProperty("description", description);
+            if (arguments != null) o.add("arguments", arguments);
+            return o;
+        }
+    }
 
     private HttpServer server;
     private ExecutorService executor;
@@ -47,6 +81,47 @@ public final class McpHttpServer {
 
     public void registerTool(McpTool tool) {
         tools.put(tool.name(), tool);
+    }
+
+    public void registerResource(McpResource resource) {
+        resources.put(resource.uri(), resource);
+    }
+
+    public void registerPrompt(McpPrompt prompt) {
+        prompts.put(prompt.name(), prompt);
+    }
+
+    public McpTool getTool(String name) {
+        return tools.get(name);
+    }
+
+    public List<String> suggestToolNames(String query, int maxSuggestions) {
+        if (query == null || query.isBlank()) return List.of();
+        String q = query.toLowerCase(Locale.ROOT);
+        return tools.keySet().stream()
+                .sorted(Comparator.comparingInt(k -> {
+                    String lk = k.toLowerCase(Locale.ROOT);
+                    if (lk.contains(q) || q.contains(lk)) return 0;
+                    return levenshtein(q, lk);
+                }))
+                .limit(maxSuggestions)
+                .toList();
+    }
+
+    private static int levenshtein(String a, String b) {
+        int[] dp = new int[b.length() + 1];
+        for (int j = 0; j <= b.length(); j++) dp[j] = j;
+        for (int i = 1; i <= a.length(); i++) {
+            int prev = dp[0];
+            dp[0] = i;
+            for (int j = 1; j <= b.length(); j++) {
+                int temp = dp[j];
+                int cost = a.charAt(i - 1) == b.charAt(j - 1) ? 0 : 1;
+                dp[j] = Math.min(Math.min(dp[j] + 1, dp[j - 1] + 1), prev + cost);
+                prev = temp;
+            }
+        }
+        return dp[b.length()];
     }
 
     public int getToolCount() {
@@ -115,7 +190,7 @@ public final class McpHttpServer {
 
             String method = exchange.getRequestMethod();
             if ("OPTIONS".equalsIgnoreCase(method)) {
-                addCorsHeaders(exchange.getResponseHeaders());
+                addCorsHeaders(exchange, exchange.getResponseHeaders());
                 exchange.sendResponseHeaders(204, -1);
                 exchange.close();
                 return;
@@ -151,9 +226,30 @@ public final class McpHttpServer {
                 return;
             }
 
+            long declaredLen = parseContentLength(exchange.getRequestHeaders().getFirst("Content-Length"));
+            if (declaredLen > MAX_BODY_BYTES) {
+                drainQuietly(exchange.getRequestBody(), MAX_BODY_BYTES * 2L);
+                exchange.getResponseHeaders().set("Connection", "close");
+                sendJson(exchange, 413, jsonRpcError(JsonNull.INSTANCE, -32600, "Request body exceeds max size (" + MAX_BODY_BYTES + " bytes)"), null);
+                return;
+            }
+
             String body;
+            boolean bodyTooLarge = false;
             try (InputStream is = exchange.getRequestBody()) {
-                body = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+                byte[] raw = readBoundedBytes(is, MAX_BODY_BYTES);
+                if (raw == null) {
+                    drainQuietly(is, MAX_BODY_BYTES * 2L);
+                    bodyTooLarge = true;
+                    body = null;
+                } else {
+                    body = new String(raw, StandardCharsets.UTF_8);
+                }
+            }
+            if (bodyTooLarge) {
+                exchange.getResponseHeaders().set("Connection", "close");
+                sendJson(exchange, 413, jsonRpcError(JsonNull.INSTANCE, -32600, "Request body exceeds max size (" + MAX_BODY_BYTES + " bytes)"), null);
+                return;
             }
             if (body.isBlank()) {
                 sendJson(exchange, 400, jsonRpcError(JsonNull.INSTANCE, -32700, "Empty JSON-RPC body"), null);
@@ -226,6 +322,7 @@ public final class McpHttpServer {
             case "initialize" -> {
                 String requestedProto = JsonUtil.getString(params, "protocolVersion", PROTOCOL_VERSION);
                 String negotiated = requestedProto.isBlank() ? PROTOCOL_VERSION : requestedProto;
+                pruneSessions();
                 String newSessionId = UUID.randomUUID().toString();
                 sessions.put(newSessionId, System.currentTimeMillis());
 
@@ -236,6 +333,17 @@ public final class McpHttpServer {
                 JsonObject toolsCap = new JsonObject();
                 toolsCap.addProperty("listChanged", false);
                 capabilities.add("tools", toolsCap);
+                if (!resources.isEmpty()) {
+                    JsonObject resCap = new JsonObject();
+                    resCap.addProperty("subscribe", false);
+                    resCap.addProperty("listChanged", false);
+                    capabilities.add("resources", resCap);
+                }
+                if (!prompts.isEmpty()) {
+                    JsonObject promptsCap = new JsonObject();
+                    promptsCap.addProperty("listChanged", false);
+                    capabilities.add("prompts", promptsCap);
+                }
                 result.add("capabilities", capabilities);
 
                 JsonObject serverInfo = new JsonObject();
@@ -243,9 +351,11 @@ public final class McpHttpServer {
                 serverInfo.addProperty("version", SERVER_VERSION);
                 result.add("serverInfo", serverInfo);
                 result.addProperty("instructions",
-                        "Universal Minecraft 1.21.11 Fabric Client MCP. Use scan_* for world/entity/block/GUI state, " +
-                        "debug_* / inspect_object / get_packets / tail_logs / get_events / get_metrics for deep debugging, " +
-                        "overlay_* for 3D/HUD visuals, sim_* / gui_action for client control, and script_* for live JS scripting.");
+                        "Universal Minecraft 1.21.11 Fabric Client MCP v1.2. " +
+                        "FAST START: Call get_snapshot first for 1-call compact state (world, player, crosshair, GUI, nearby entities, recent errors, MCP flags). " +
+                        "EFFICIENCY: Use batch_call to execute up to 15 tools in 1 round-trip. get_world_info omits onlinePlayers by default (pass includePlayers=true if needed); get_player_state omits raw item components by default (pass includeRawComponents=true if needed). " +
+                        "REFLECTION: inspect_class and inspect_mixins accept short aliases (Minecraft, Gui, GameRenderer, LevelRenderer, ClientLevel, LocalPlayer, Connection, Screen) plus Mojang/Yarn/Intermediary names. " +
+                        "SAFETY: Tools with readOnlyHint=true are side-effect free. Press F9 or call safety_control(action='stop') for instant kill switch.");
 
                 yield new RpcOutcome(jsonRpcResult(id, result), newSessionId);
             }
@@ -267,7 +377,9 @@ public final class McpHttpServer {
                         : new JsonObject();
                 McpTool tool = tools.get(toolName);
                 if (tool == null) {
-                    yield new RpcOutcome(jsonRpcError(id, -32602, "Unknown tool: " + toolName), existingSessionId);
+                    List<String> suggestions = suggestToolNames(toolName, 3);
+                    String hint = suggestions.isEmpty() ? "" : " Did you mean: " + String.join(", ", suggestions) + "?";
+                    yield new RpcOutcome(jsonRpcError(id, -32602, "Unknown tool: '" + toolName + "'." + hint), existingSessionId);
                 }
 
                 JsonObject callResult = new JsonObject();
@@ -276,17 +388,22 @@ public final class McpHttpServer {
                 textBlock.addProperty("type", "text");
                 try {
                     JsonElement data = tool.handler().apply(args);
-                    textBlock.addProperty("text", JsonUtil.GSON.toJson(data));
+                    boolean toolError = isToolErrorPayload(data);
+                    if (toolError && data.isJsonObject()) {
+                        attachAutoHint(toolName, data.getAsJsonObject());
+                    }
+                    textBlock.addProperty("text", JsonUtil.COMPACT_GSON.toJson(data));
                     content.add(textBlock);
                     callResult.add("content", content);
-                    callResult.addProperty("isError", false);
+                    callResult.addProperty("isError", toolError);
                 } catch (Throwable t) {
                     LOGGER.warn("[mcmcp] Tool '{}' failed: {}", toolName, t.toString());
                     JsonObject errObj = new JsonObject();
                     errObj.addProperty("ok", false);
                     errObj.addProperty("tool", toolName);
                     errObj.addProperty("error", t.getClass().getSimpleName() + ": " + t.getMessage());
-                    textBlock.addProperty("text", JsonUtil.GSON.toJson(errObj));
+                    attachAutoHint(toolName, errObj);
+                    textBlock.addProperty("text", JsonUtil.COMPACT_GSON.toJson(errObj));
                     content.add(textBlock);
                     callResult.add("content", content);
                     callResult.addProperty("isError", true);
@@ -294,20 +411,92 @@ public final class McpHttpServer {
                 yield new RpcOutcome(jsonRpcResult(id, callResult), existingSessionId);
             }
             case "resources/list" -> {
+                JsonArray arr = new JsonArray();
+                resources.values().stream()
+                        .sorted(Comparator.comparing(McpResource::uri))
+                        .forEach(r -> arr.add(r.toDescriptor()));
                 JsonObject result = new JsonObject();
-                result.add("resources", new JsonArray());
+                result.add("resources", arr);
                 yield new RpcOutcome(jsonRpcResult(id, result), existingSessionId);
             }
+            case "resources/read" -> {
+                String uri = JsonUtil.getString(params, "uri", "");
+                McpResource res = resources.get(uri);
+                if (res == null) {
+                    yield new RpcOutcome(jsonRpcError(id, -32602, "Unknown resource URI: " + uri + " (available: " + String.join(", ", resources.keySet()) + ")"), existingSessionId);
+                }
+                try {
+                    JsonObject item = new JsonObject();
+                    item.addProperty("uri", res.uri());
+                    item.addProperty("mimeType", res.mimeType());
+                    item.addProperty("text", res.reader().get());
+                    JsonArray contents = new JsonArray();
+                    contents.add(item);
+                    JsonObject result = new JsonObject();
+                    result.add("contents", contents);
+                    yield new RpcOutcome(jsonRpcResult(id, result), existingSessionId);
+                } catch (Throwable t) {
+                    yield new RpcOutcome(jsonRpcError(id, -32603, "Failed to read resource '" + uri + "': " + t.getMessage()), existingSessionId);
+                }
+            }
             case "prompts/list" -> {
+                JsonArray arr = new JsonArray();
+                prompts.values().stream()
+                        .sorted(Comparator.comparing(McpPrompt::name))
+                        .forEach(p -> arr.add(p.toDescriptor()));
                 JsonObject result = new JsonObject();
-                result.add("prompts", new JsonArray());
+                result.add("prompts", arr);
                 yield new RpcOutcome(jsonRpcResult(id, result), existingSessionId);
+            }
+            case "prompts/get" -> {
+                String name = JsonUtil.getString(params, "name", "");
+                McpPrompt prompt = prompts.get(name);
+                if (prompt == null) {
+                    yield new RpcOutcome(jsonRpcError(id, -32602, "Unknown prompt: " + name + " (available: " + String.join(", ", prompts.keySet()) + ")"), existingSessionId);
+                }
+                JsonObject pArgs = params.has("arguments") && params.get("arguments").isJsonObject()
+                        ? params.getAsJsonObject("arguments")
+                        : new JsonObject();
+                try {
+                    JsonObject result = new JsonObject();
+                    result.addProperty("description", prompt.description());
+                    result.add("messages", prompt.messagesBuilder().apply(pArgs));
+                    yield new RpcOutcome(jsonRpcResult(id, result), existingSessionId);
+                } catch (Throwable t) {
+                    yield new RpcOutcome(jsonRpcError(id, -32603, "Failed to render prompt '" + name + "': " + t.getMessage()), existingSessionId);
+                }
             }
             default -> new RpcOutcome(
                     isNotification ? null : jsonRpcError(id, -32601, "Method not found: " + rpcMethod),
                     existingSessionId
             );
         };
+    }
+
+    public static boolean isToolErrorPayload(JsonElement data) {
+        if (data != null && data.isJsonObject()) {
+            JsonObject obj = data.getAsJsonObject();
+            if (obj.has("ok") && obj.get("ok").isJsonPrimitive() && !obj.get("ok").getAsBoolean()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static void attachAutoHint(String toolName, JsonObject errObj) {
+        if (errObj == null || errObj.has("hint")) return;
+        String msg = JsonUtil.getString(errObj, "error", "").toLowerCase(Locale.ROOT);
+        if (msg.contains("not in a world")) {
+            errObj.addProperty("hint", "Join a singleplayer world or multiplayer server first, or call get_world_info / inspect_gui / get_status which work on menu screens.");
+        } else if (msg.contains("kill switch")) {
+            errObj.addProperty("hint", "Emergency kill switch is active. Call safety_control(action='resume') or press F9 in Minecraft to resume.");
+        } else if (msg.contains("disabled") && msg.contains("config")) {
+            errObj.addProperty("hint", "Enable the required feature flag via safety_control(action='set_flags', ...).");
+        } else if (msg.contains("class not found")) {
+            errObj.addProperty("hint", "Use a short alias (Minecraft, Gui, GameRenderer, LevelRenderer, ClientLevel, LocalPlayer, Connection, Screen) or Intermediary class name like net.minecraft.class_310.");
+        } else if (msg.contains("no screen") || msg.contains("no open")) {
+            errObj.addProperty("hint", "No GUI screen is currently open. Call get_snapshot or inspect_gui to check activeScreen.");
+        }
     }
 
     private boolean checkAuth(HttpExchange exchange) {
@@ -332,16 +521,89 @@ public final class McpHttpServer {
         return res == 0;
     }
 
-    private static boolean isLoopbackOriginValid(HttpExchange exchange) {
-        String origin = exchange.getRequestHeaders().getFirst("Origin");
-        if (origin == null || origin.isBlank()) return true;
-        return origin.startsWith("http://127.0.0.1")
-                || origin.startsWith("http://localhost")
-                || origin.startsWith("http://[::1]");
+    private void pruneSessions() {
+        long now = System.currentTimeMillis();
+        sessions.entrySet().removeIf(e -> (now - e.getValue()) > SESSION_TTL_MS);
+        while (sessions.size() >= MAX_SESSIONS) {
+            String oldestKey = null;
+            long oldestTs = Long.MAX_VALUE;
+            for (Map.Entry<String, Long> e : sessions.entrySet()) {
+                if (e.getValue() < oldestTs) {
+                    oldestTs = e.getValue();
+                    oldestKey = e.getKey();
+                }
+            }
+            if (oldestKey == null) break;
+            sessions.remove(oldestKey);
+        }
     }
 
-    private static void addCorsHeaders(Headers headers) {
-        headers.set("Access-Control-Allow-Origin", "http://127.0.0.1");
+    private static long parseContentLength(String header) {
+        if (header == null || header.isBlank()) return -1L;
+        try {
+            return Long.parseLong(header.trim());
+        } catch (NumberFormatException e) {
+            return -1L;
+        }
+    }
+
+    private static void drainQuietly(InputStream is, long maxDrainBytes) {
+        if (is == null) return;
+        byte[] buf = new byte[8192];
+        long drained = 0L;
+        try {
+            int n;
+            while (drained < maxDrainBytes && (n = is.read(buf)) != -1) {
+                drained += n;
+            }
+        } catch (IOException ignored) {
+            // Ignore client disconnects during bounded drain
+        }
+    }
+
+    private static byte[] readBoundedBytes(InputStream is, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int total = 0;
+        int n;
+        while ((n = is.read(buf)) != -1) {
+            total += n;
+            if (total > maxBytes) {
+                return null;
+            }
+            out.write(buf, 0, n);
+        }
+        return out.toByteArray();
+    }
+
+    private static boolean isLoopbackOriginValid(HttpExchange exchange) {
+        return isValidLoopbackOrigin(exchange.getRequestHeaders().getFirst("Origin"));
+    }
+
+    public static boolean isValidLoopbackOrigin(String origin) {
+        if (origin == null || origin.isBlank()) return true;
+        try {
+            URI uri = URI.create(origin.trim());
+            String scheme = uri.getScheme();
+            if (scheme == null || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))) {
+                return false;
+            }
+            String host = uri.getHost();
+            if (host == null) return false;
+            return "127.0.0.1".equals(host)
+                    || "localhost".equalsIgnoreCase(host)
+                    || "::1".equals(host)
+                    || "[::1]".equals(host);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    private static void addCorsHeaders(HttpExchange exchange, Headers headers) {
+        String origin = exchange.getRequestHeaders().getFirst("Origin");
+        String allowedOrigin = (origin != null && !origin.isBlank() && isValidLoopbackOrigin(origin)) ? origin.trim() : "http://127.0.0.1";
+        headers.set("Access-Control-Allow-Origin", allowedOrigin);
+        headers.set("Vary", "Origin");
         headers.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
         headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-MCP-Token, Mcp-Session-Id");
         headers.set("Access-Control-Expose-Headers", "Mcp-Session-Id");
@@ -369,7 +631,7 @@ public final class McpHttpServer {
     private static void sendJson(HttpExchange exchange, int status, JsonElement body, String sessionId) throws IOException {
         byte[] bytes = JsonUtil.GSON.toJson(body).getBytes(StandardCharsets.UTF_8);
         Headers h = exchange.getResponseHeaders();
-        addCorsHeaders(h);
+        addCorsHeaders(exchange, h);
         h.set("Content-Type", "application/json; charset=utf-8");
         if (sessionId != null && !sessionId.isBlank()) {
             h.set("Mcp-Session-Id", sessionId);

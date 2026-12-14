@@ -2,33 +2,35 @@ package dev.mcmcp.action;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import com.mojang.blaze3d.platform.NativeImage;
 import dev.mcmcp.config.McpConfig;
 import dev.mcmcp.core.MainThreadDispatcher;
 import dev.mcmcp.core.SafetyGuard;
 import dev.mcmcp.mixin.MinecraftMixin;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.loader.api.FabricLoader;
-import net.minecraft.class_1011;
-import net.minecraft.class_11905;
-import net.minecraft.class_11908;
-import net.minecraft.class_11909;
-import net.minecraft.class_11910;
-import net.minecraft.class_1268;
-import net.minecraft.class_1269;
-import net.minecraft.class_1297;
-import net.minecraft.class_1703;
-import net.minecraft.class_1713;
-import net.minecraft.class_2338;
-import net.minecraft.class_2350;
-import net.minecraft.class_243;
-import net.minecraft.class_310;
-import net.minecraft.class_318;
-import net.minecraft.class_3532;
-import net.minecraft.class_3965;
-import net.minecraft.class_437;
-import net.minecraft.class_636;
-import net.minecraft.class_638;
-import net.minecraft.class_746;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.Screenshot;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.CharacterEvent;
+import net.minecraft.client.input.KeyEvent;
+import net.minecraft.client.input.MouseButtonEvent;
+import net.minecraft.client.input.MouseButtonInfo;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.MultiPlayerGameMode;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
+import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
+import net.minecraft.world.InteractionResult;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.inventory.AbstractContainerMenu;
+import net.minecraft.world.inventory.ClickType;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.Vec3;
+
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
@@ -88,7 +90,7 @@ public final class ActionSimulator {
         lastMoveStatus = "stopped_by_kill_switch";
     }
 
-    private void onClientTick(class_310 mc) {
+    private void onClientTick(Minecraft mc) {
         if (safetyGuard.isKillSwitchActive()) {
             if (!VIRTUAL_HELD_KEYS.isEmpty() || activeMoveGoal != null) {
                 emergencyReleaseAll();
@@ -114,14 +116,14 @@ public final class ActionSimulator {
         }
     }
 
-    private void tickMoveGoal(class_310 mc, MoveGoal goal) {
-        class_746 player = mc.field_1724;
-        if (player == null || mc.field_1687 == null) {
+    private void tickMoveGoal(Minecraft mc, MoveGoal goal) {
+        LocalPlayer player = mc.player;
+        if (player == null || mc.level == null) {
             stopMoveGoal("aborted_no_player");
             return;
         }
-        double dx = goal.x() - player.method_23317();
-        double dz = goal.z() - player.method_23321();
+        double dx = goal.x() - player.getX();
+        double dz = goal.z() - player.getZ();
         double horizDist = Math.hypot(dx, dz);
 
         if (horizDist <= goal.tolerance()) {
@@ -133,15 +135,15 @@ public final class ActionSimulator {
             return;
         }
 
-        float targetYaw = (float) (class_3532.method_15349(dz, dx) * (180.0 / Math.PI)) - 90.0f;
-        player.method_36456(targetYaw);
-        player.method_5847(targetYaw);
+        float targetYaw = (float) (Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
+        player.setYRot(targetYaw);
+        player.setYHeadRot(targetYaw);
 
         VIRTUAL_HELD_KEYS.put("key.forward", new AtomicInteger(2));
         if (goal.sprint()) {
             VIRTUAL_HELD_KEYS.put("key.sprint", new AtomicInteger(2));
         }
-        if (goal.autoJump() && player.field_5976 && player.method_24828()) {
+        if (goal.autoJump() && player.horizontalCollision && player.onGround()) {
             VIRTUAL_HELD_KEYS.put("key.jump", new AtomicInteger(2));
         }
 
@@ -192,35 +194,35 @@ public final class ActionSimulator {
     public JsonObject lookAt(Double yaw, Double pitch, Double x, Double y, Double z, Integer entityId) {
         assertAllowed();
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
-            class_746 player = requirePlayer(mc);
+            Minecraft mc = Minecraft.getInstance();
+            LocalPlayer player = requirePlayer(mc);
             float newYaw;
             float newPitch;
 
             if (entityId != null) {
-                class_638 level = requireLevel(mc);
-                class_1297 target = level.method_8469(entityId);
+                ClientLevel level = requireLevel(mc);
+                Entity target = level.getEntity(entityId);
                 if (target == null) {
                     throw new IllegalArgumentException("Entity not found: " + entityId);
                 }
-                class_243 aim = target.method_33571();
-                float[] rot = computeLookAngles(player.method_33571(), aim);
+                Vec3 aim = target.getEyePosition();
+                float[] rot = computeLookAngles(player.getEyePosition(), aim);
                 newYaw = rot[0];
                 newPitch = rot[1];
             } else if (x != null && y != null && z != null) {
-                float[] rot = computeLookAngles(player.method_33571(), new class_243(x, y, z));
+                float[] rot = computeLookAngles(player.getEyePosition(), new Vec3(x, y, z));
                 newYaw = rot[0];
                 newPitch = rot[1];
             } else if (yaw != null || pitch != null) {
-                newYaw = yaw != null ? yaw.floatValue() : player.method_36454();
-                newPitch = pitch != null ? class_3532.method_15363(pitch.floatValue(), -90f, 90f) : player.method_36455();
+                newYaw = yaw != null ? yaw.floatValue() : player.getYRot();
+                newPitch = pitch != null ? Mth.clamp(pitch.floatValue(), -90f, 90f) : player.getXRot();
             } else {
                 throw new IllegalArgumentException("Provide (yaw/pitch), (x,y,z), or entityId.");
             }
 
-            player.method_36456(newYaw);
-            player.method_5847(newYaw);
-            player.method_36457(newPitch);
+            player.setYRot(newYaw);
+            player.setYHeadRot(newYaw);
+            player.setXRot(newPitch);
 
             JsonObject res = new JsonObject();
             res.addProperty("ok", true);
@@ -296,16 +298,16 @@ public final class ActionSimulator {
     public JsonObject interactWorld(String action, Integer entityId, Integer x, Integer y, Integer z, String face, String handName, Integer hotbarSlot) {
         assertAllowed();
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
-            class_746 player = requirePlayer(mc);
-            class_638 level = requireLevel(mc);
-            class_636 gameMode = mc.field_1761;
+            Minecraft mc = Minecraft.getInstance();
+            LocalPlayer player = requirePlayer(mc);
+            ClientLevel level = requireLevel(mc);
+            MultiPlayerGameMode gameMode = mc.gameMode;
             if (gameMode == null) {
                 throw new IllegalStateException("GameMode is null (not in a world).");
             }
-            class_1268 hand = "OFF_HAND".equalsIgnoreCase(handName) || "off".equalsIgnoreCase(handName)
-                    ? class_1268.field_5810
-                    : class_1268.field_5808;
+            InteractionHand hand = "OFF_HAND".equalsIgnoreCase(handName) || "off".equalsIgnoreCase(handName)
+                    ? InteractionHand.OFF_HAND
+                    : InteractionHand.MAIN_HAND;
 
             JsonObject res = new JsonObject();
             String act = action == null ? "" : action.toLowerCase(Locale.ROOT);
@@ -314,17 +316,17 @@ public final class ActionSimulator {
                     if (hotbarSlot == null || hotbarSlot < 0 || hotbarSlot > 8) {
                         throw new IllegalArgumentException("hotbarSlot must be 0..8");
                     }
-                    player.method_31548().method_61496(hotbarSlot);
+                    player.getInventory().setSelectedSlot(hotbarSlot);
                     res.addProperty("ok", true);
                     res.addProperty("selectedSlot", hotbarSlot);
-                    res.addProperty("selectedItem", player.method_31548().method_7391().method_7954().getString());
+                    res.addProperty("selectedItem", player.getInventory().getSelectedItem().getDisplayName().getString());
                 }
                 case "attack" -> {
                     if (entityId != null) {
-                        class_1297 target = level.method_8469(entityId);
+                        Entity target = level.getEntity(entityId);
                         if (target == null) throw new IllegalArgumentException("Entity not found: " + entityId);
-                        gameMode.method_2918(player, target);
-                        player.method_6104(class_1268.field_5808);
+                        gameMode.attack(player, target);
+                        player.swing(InteractionHand.MAIN_HAND);
                         res.addProperty("ok", true);
                         res.addProperty("attackedEntityId", entityId);
                     } else {
@@ -337,12 +339,12 @@ public final class ActionSimulator {
                     if (x == null || y == null || z == null) {
                         throw new IllegalArgumentException("x, y, z are required for interact_block.");
                     }
-                    class_2338 pos = new class_2338(x, y, z);
-                    class_2350 dir = parseDirection(face);
-                    class_243 hitVec = class_243.method_24953(pos).method_1031(dir.method_10148() * 0.5, dir.method_10164() * 0.5, dir.method_10165() * 0.5);
-                    class_3965 bhr = new class_3965(hitVec, dir, pos, false);
-                    class_1269 ir = gameMode.method_2896(player, hand, bhr);
-                    player.method_6104(hand);
+                    BlockPos pos = new BlockPos(x, y, z);
+                    Direction dir = parseDirection(face);
+                    Vec3 hitVec = Vec3.atCenterOf(pos).add(dir.getStepX() * 0.5, dir.getStepY() * 0.5, dir.getStepZ() * 0.5);
+                    BlockHitResult bhr = new BlockHitResult(hitVec, dir, pos, false);
+                    InteractionResult ir = gameMode.useItemOn(player, hand, bhr);
+                    player.swing(hand);
                     res.addProperty("ok", true);
                     res.addProperty("result", String.valueOf(ir));
                 }
@@ -350,30 +352,30 @@ public final class ActionSimulator {
                     if (x == null || y == null || z == null) {
                         throw new IllegalArgumentException("x, y, z are required for break_block_start.");
                     }
-                    class_2338 pos = new class_2338(x, y, z);
-                    class_2350 dir = parseDirection(face);
-                    boolean started = gameMode.method_2910(pos, dir);
-                    player.method_6104(class_1268.field_5808);
+                    BlockPos pos = new BlockPos(x, y, z);
+                    Direction dir = parseDirection(face);
+                    boolean started = gameMode.startDestroyBlock(pos, dir);
+                    player.swing(InteractionHand.MAIN_HAND);
                     res.addProperty("ok", true);
                     res.addProperty("started", started);
                 }
                 case "break_block_stop" -> {
-                    gameMode.method_2925();
+                    gameMode.stopDestroyBlock();
                     res.addProperty("ok", true);
                 }
                 case "interact_entity" -> {
                     if (entityId == null) {
                         throw new IllegalArgumentException("entityId is required for interact_entity.");
                     }
-                    class_1297 target = level.method_8469(entityId);
+                    Entity target = level.getEntity(entityId);
                     if (target == null) throw new IllegalArgumentException("Entity not found: " + entityId);
-                    class_1269 ir = gameMode.method_2905(player, target, hand);
-                    player.method_6104(hand);
+                    InteractionResult ir = gameMode.interact(player, target, hand);
+                    player.swing(hand);
                     res.addProperty("ok", true);
                     res.addProperty("result", String.valueOf(ir));
                 }
                 case "use_item" -> {
-                    class_1269 ir = gameMode.method_2919(player, hand);
+                    InteractionResult ir = gameMode.useItem(player, hand);
                     res.addProperty("ok", true);
                     res.addProperty("result", String.valueOf(ir));
                 }
@@ -395,17 +397,17 @@ public final class ActionSimulator {
     public JsonObject interactGui(String action, Double x, Double y, Integer button, Integer slotIndex, String clickTypeName, Integer keyCode, Integer modifiers, String text) {
         assertAllowed();
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
-            class_437 screen = mc.field_1755;
+            Minecraft mc = Minecraft.getInstance();
+            Screen screen = mc.screen;
             JsonObject res = new JsonObject();
             String act = action == null ? "" : action.toLowerCase(Locale.ROOT);
 
             switch (act) {
                 case "close" -> {
                     if (screen != null) {
-                        screen.method_25419();
+                        screen.onClose();
                     }
-                    mc.method_1507(null);
+                    mc.setScreen(null);
                     res.addProperty("ok", true);
                     res.addProperty("closed", screen != null ? screen.getClass().getName() : "none");
                 }
@@ -414,23 +416,23 @@ public final class ActionSimulator {
                     if (x == null || y == null) throw new IllegalArgumentException("x and y are required for gui click.");
                     int btn = button != null ? button : 0;
                     int mods = modifiers != null ? modifiers : 0;
-                    class_11909 ev = new class_11909(x, y, new class_11910(btn, mods));
-                    boolean clicked = screen.method_25402(ev, false);
-                    boolean released = screen.method_25406(ev);
+                    MouseButtonEvent ev = new MouseButtonEvent(x, y, new MouseButtonInfo(btn, mods));
+                    boolean clicked = screen.mouseClicked(ev, false);
+                    boolean released = screen.mouseReleased(ev);
                     res.addProperty("ok", true);
                     res.addProperty("mouseClickedHandled", clicked);
                     res.addProperty("mouseReleasedHandled", released);
                 }
                 case "click_slot" -> {
-                    class_746 player = requirePlayer(mc);
-                    if (mc.field_1761 == null) throw new IllegalStateException("GameMode is null.");
+                    LocalPlayer player = requirePlayer(mc);
+                    if (mc.gameMode == null) throw new IllegalStateException("GameMode is null.");
                     if (slotIndex == null) throw new IllegalArgumentException("slotIndex is required for click_slot.");
-                    class_1703 menu = player.field_7512;
+                    AbstractContainerMenu menu = player.containerMenu;
                     int btn = button != null ? button : 0;
-                    class_1713 ct = parseClickType(clickTypeName);
-                    mc.field_1761.method_2906(menu.field_7763, slotIndex, btn, ct, player);
+                    ClickType ct = parseClickType(clickTypeName);
+                    mc.gameMode.handleInventoryMouseClick(menu.containerId, slotIndex, btn, ct, player);
                     res.addProperty("ok", true);
-                    res.addProperty("containerId", menu.field_7763);
+                    res.addProperty("containerId", menu.containerId);
                     res.addProperty("slotIndex", slotIndex);
                     res.addProperty("clickType", ct.name());
                 }
@@ -438,9 +440,9 @@ public final class ActionSimulator {
                     if (screen == null) throw new IllegalStateException("No GUI screen is currently open.");
                     if (keyCode == null) throw new IllegalArgumentException("keyCode (GLFW key code, e.g. 256=ESC, 257=ENTER) is required.");
                     int mods = modifiers != null ? modifiers : 0;
-                    class_11908 ev = new class_11908(keyCode, 0, mods);
-                    boolean pressed = screen.method_25404(ev);
-                    boolean released = screen.method_16803(ev);
+                    KeyEvent ev = new KeyEvent(keyCode, 0, mods);
+                    boolean pressed = screen.keyPressed(ev);
+                    boolean released = screen.keyReleased(ev);
                     res.addProperty("ok", true);
                     res.addProperty("keyPressedHandled", pressed);
                     res.addProperty("keyReleasedHandled", released);
@@ -453,7 +455,7 @@ public final class ActionSimulator {
                     for (int i = 0; i < text.length(); i++) {
                         int cp = text.codePointAt(i);
                         if (Character.isSupplementaryCodePoint(cp)) i++;
-                        if (screen.method_25400(new class_11905(cp, mods))) {
+                        if (screen.charTyped(new CharacterEvent(cp, mods))) {
                             accepted++;
                         }
                     }
@@ -473,17 +475,17 @@ public final class ActionSimulator {
             throw new IllegalArgumentException("message cannot be empty.");
         }
         return dispatcher.call(() -> {
-            class_310 mc = class_310.method_1551();
-            class_746 player = requirePlayer(mc);
-            if (player.field_3944 == null) {
+            Minecraft mc = Minecraft.getInstance();
+            LocalPlayer player = requirePlayer(mc);
+            if (player.connection == null) {
                 throw new IllegalStateException("Not connected to a server/world.");
             }
             String trimmed = message.trim();
             boolean isCommand = trimmed.startsWith("/");
             if (isCommand) {
-                player.field_3944.method_45730(trimmed.substring(1));
+                player.connection.sendCommand(trimmed.substring(1));
             } else {
-                player.field_3944.method_45729(trimmed);
+                player.connection.sendChat(trimmed);
             }
             JsonObject res = new JsonObject();
             res.addProperty("ok", true);
@@ -495,21 +497,21 @@ public final class ActionSimulator {
 
     public JsonObject captureScreenshot(boolean includeBase64) {
         CompletableFuture<JsonObject> future = new CompletableFuture<>();
-        class_310 mc = class_310.method_1551();
+        Minecraft mc = Minecraft.getInstance();
         mc.execute(() -> {
             try {
-                class_318.method_1663(mc.method_1522(), (class_1011 image) -> {
+                Screenshot.takeScreenshot(mc.getMainRenderTarget(), (NativeImage image) -> {
                     try (image) {
                         Path dir = FabricLoader.getInstance().getGameDir().resolve("screenshots").resolve("mcmcp");
                         Files.createDirectories(dir);
                         Path outFile = dir.resolve("mcp_" + System.currentTimeMillis() + ".png");
-                        image.method_4314(outFile);
+                        image.writeToFile(outFile);
 
                         JsonObject res = new JsonObject();
                         res.addProperty("ok", true);
                         res.addProperty("path", outFile.toAbsolutePath().toString());
-                        res.addProperty("width", image.method_4307());
-                        res.addProperty("height", image.method_4323());
+                        res.addProperty("width", image.getWidth());
+                        res.addProperty("height", image.getHeight());
                         if (includeBase64) {
                             byte[] pngBytes = Files.readAllBytes(outFile);
                             res.addProperty("mimeType", "image/png");
@@ -531,34 +533,34 @@ public final class ActionSimulator {
         }
     }
 
-    private static float[] computeLookAngles(class_243 from, class_243 to) {
-        double dx = to.field_1352 - from.field_1352;
-        double dy = to.field_1351 - from.field_1351;
-        double dz = to.field_1350 - from.field_1350;
+    private static float[] computeLookAngles(Vec3 from, Vec3 to) {
+        double dx = to.x - from.x;
+        double dy = to.y - from.y;
+        double dz = to.z - from.z;
         double horiz = Math.hypot(dx, dz);
-        float yaw = (float) (class_3532.method_15349(dz, dx) * (180.0 / Math.PI)) - 90.0f;
-        float pitch = (float) -(class_3532.method_15349(dy, horiz) * (180.0 / Math.PI));
-        return new float[]{class_3532.method_15393(yaw), class_3532.method_15363(pitch, -90.0f, 90.0f)};
+        float yaw = (float) (Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
+        float pitch = (float) -(Mth.atan2(dy, horiz) * (180.0 / Math.PI));
+        return new float[]{Mth.wrapDegrees(yaw), Mth.clamp(pitch, -90.0f, 90.0f)};
     }
 
-    private static class_2350 parseDirection(String face) {
-        if (face == null || face.isBlank()) return class_2350.field_11036;
+    private static Direction parseDirection(String face) {
+        if (face == null || face.isBlank()) return Direction.UP;
         return switch (face.toLowerCase(Locale.ROOT)) {
-            case "down", "bottom" -> class_2350.field_11033;
-            case "north" -> class_2350.field_11043;
-            case "south" -> class_2350.field_11035;
-            case "west" -> class_2350.field_11039;
-            case "east" -> class_2350.field_11034;
-            default -> class_2350.field_11036;
+            case "down", "bottom" -> Direction.DOWN;
+            case "north" -> Direction.NORTH;
+            case "south" -> Direction.SOUTH;
+            case "west" -> Direction.WEST;
+            case "east" -> Direction.EAST;
+            default -> Direction.UP;
         };
     }
 
-    private static class_1713 parseClickType(String name) {
-        if (name == null || name.isBlank()) return class_1713.field_7790;
+    private static ClickType parseClickType(String name) {
+        if (name == null || name.isBlank()) return ClickType.PICKUP;
         try {
-            return class_1713.valueOf(name.toUpperCase(Locale.ROOT));
+            return ClickType.valueOf(name.toUpperCase(Locale.ROOT));
         } catch (IllegalArgumentException e) {
-            return class_1713.field_7790;
+            return ClickType.PICKUP;
         }
     }
 
@@ -585,13 +587,13 @@ public final class ActionSimulator {
         };
     }
 
-    private static class_746 requirePlayer(class_310 mc) {
-        if (mc.field_1724 == null) throw new IllegalStateException("Player is null (not in a world).");
-        return mc.field_1724;
+    private static LocalPlayer requirePlayer(Minecraft mc) {
+        if (mc.player == null) throw new IllegalStateException("Player is null (not in a world).");
+        return mc.player;
     }
 
-    private static class_638 requireLevel(class_310 mc) {
-        if (mc.field_1687 == null) throw new IllegalStateException("Level is null (not in a world).");
-        return mc.field_1687;
+    private static ClientLevel requireLevel(Minecraft mc) {
+        if (mc.level == null) throw new IllegalStateException("Level is null (not in a world).");
+        return mc.level;
     }
 }

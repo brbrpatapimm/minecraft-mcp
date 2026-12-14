@@ -6,10 +6,11 @@ import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientEntityEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
-import net.minecraft.class_310;
-import net.minecraft.class_437;
-import net.minecraft.class_746;
-import net.minecraft.class_7923;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.player.LocalPlayer;
+import net.minecraft.core.registries.BuiltInRegistries;
+
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Locale;
@@ -67,9 +68,9 @@ public final class EventMonitor {
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             JsonObject data = new JsonObject();
-            if (client.method_1558() != null) {
-                data.addProperty("server", client.method_1558().field_3761);
-                data.addProperty("serverName", client.method_1558().field_3752);
+            if (client.getCurrentServer() != null) {
+                data.addProperty("server", client.getCurrentServer().ip);
+                data.addProperty("serverName", client.getCurrentServer().name);
             } else {
                 data.addProperty("singleplayer", true);
             }
@@ -87,43 +88,43 @@ public final class EventMonitor {
         ClientEntityEvents.ENTITY_LOAD.register((entity, world) -> {
             if (entity == null) return;
             JsonObject data = new JsonObject();
-            data.addProperty("entityId", entity.method_5628());
-            data.addProperty("type", class_7923.field_41177.method_10221(entity.method_5864()).toString());
-            data.addProperty("name", entity.method_5477().getString());
-            data.addProperty("x", Math.round(entity.method_23317() * 100.0) / 100.0);
-            data.addProperty("y", Math.round(entity.method_23318() * 100.0) / 100.0);
-            data.addProperty("z", Math.round(entity.method_23321() * 100.0) / 100.0);
+            data.addProperty("entityId", entity.getId());
+            data.addProperty("type", BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).toString());
+            data.addProperty("name", entity.getName().getString());
+            data.addProperty("x", Math.round(entity.getX() * 100.0) / 100.0);
+            data.addProperty("y", Math.round(entity.getY() * 100.0) / 100.0);
+            data.addProperty("z", Math.round(entity.getZ() * 100.0) / 100.0);
             emit("entity_load", data);
         });
 
         ClientEntityEvents.ENTITY_UNLOAD.register((entity, world) -> {
             if (entity == null) return;
             JsonObject data = new JsonObject();
-            data.addProperty("entityId", entity.method_5628());
-            data.addProperty("type", class_7923.field_41177.method_10221(entity.method_5864()).toString());
+            data.addProperty("entityId", entity.getId());
+            data.addProperty("type", BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).toString());
             emit("entity_unload", data);
         });
 
         ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);
     }
 
-    private void onClientTick(class_310 mc) {
-        class_437 screen = mc.field_1755;
+    private void onClientTick(Minecraft mc) {
+        Screen screen = mc.screen;
         String screenClass = screen != null ? screen.getClass().getName() : null;
         if (!Objects.equals(screenClass, lastScreenClass)) {
             JsonObject data = new JsonObject();
             data.addProperty("previous", lastScreenClass);
             data.addProperty("current", screenClass);
             if (screen != null) {
-                data.addProperty("title", screen.method_25440().getString());
+                data.addProperty("title", screen.getTitle().getString());
             }
             emit("screen_change", data);
             lastScreenClass = screenClass;
         }
 
-        class_746 player = mc.field_1724;
-        if (player != null && mc.field_1687 != null) {
-            String dim = mc.field_1687.method_27983().method_29177().toString();
+        LocalPlayer player = mc.player;
+        if (player != null && mc.level != null) {
+            String dim = mc.level.dimension().identifier().toString();
             if (!Objects.equals(dim, lastDimension)) {
                 JsonObject data = new JsonObject();
                 data.addProperty("previous", lastDimension);
@@ -132,7 +133,7 @@ public final class EventMonitor {
                 lastDimension = dim;
             }
 
-            float health = player.method_6032();
+            float health = player.getHealth();
             if (lastHealth >= 0f && Math.abs(health - lastHealth) >= 0.01f) {
                 JsonObject data = new JsonObject();
                 data.addProperty("previous", lastHealth);
@@ -142,12 +143,12 @@ public final class EventMonitor {
             }
             lastHealth = health;
 
-            boolean dead = player.method_29504();
+            boolean dead = player.isDeadOrDying();
             if (dead && !lastDead) {
                 JsonObject data = new JsonObject();
-                data.addProperty("x", player.method_23317());
-                data.addProperty("y", player.method_23318());
-                data.addProperty("z", player.method_23321());
+                data.addProperty("x", player.getX());
+                data.addProperty("y", player.getY());
+                data.addProperty("z", player.getZ());
                 emit("player_death", data);
             }
             lastDead = dead;

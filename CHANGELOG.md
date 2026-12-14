@@ -1,10 +1,38 @@
-﻿# Changelog
+# Changelog
+
+All notable changes to **Minecraft Universal MCP (Fabric 1.21.11)** are documented in this file.
+
+## [1.2.0] - 2026-12-14
+
+### Agentic AI DX (10/10 Efficiency & Usability)
+- **1-Call Situational Snapshot (`get_snapshot`)**: Combined world/dimension/weather/FPS, player position/rotation/HP/food/held items, crosshair target, open GUI summary, nearest entities, recent `WARN`/`ERROR` logs, and MCP safety/script flags into a single compact (~400-token) response.
+- **Multi-Tool Batching (`batch_call`)**: Execute up to 15 MCP tools sequentially in a single HTTP round-trip with per-call `ok`, `elapsedMs`, and `data` results, `stopOnError` support, and nested-batch protection.
+- **Compact Default Payloads**: Switched JSON serialization to `COMPACT_GSON`. `get_world_info` now omits `onlinePlayers` by default (`includePlayers=true` to include); `get_player_state` omits raw item components by default (`includeRawComponents=true` to include).
+- **MCP 2025-03-26 Full Capabilities**:
+  - `initialize` now returns agent `instructions` plus `resources` and `prompts` capabilities.
+  - All 31 tools now include MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+  - Added 3 MCP Resources (`resources/list`, `resources/read`): `minecraft://snapshot`, `minecraft://status`, `minecraft://guide`.
+  - Added 4 MCP Prompts (`prompts/list`, `prompts/get`): `debug_performance`, `debug_mixins_and_mods`, `inspect_network_packets`, `author_live_script`.
+- **Self-Healing Errors & Fuzzy Tool Suggestions**: Unknown tool calls return Levenshtein/substring `Did you mean: ...` hints; error payloads automatically set `isError: true` and attach actionable recovery `hint` messages.
+- **Reflection Short Aliases**: `inspect_class` and `inspect_mixins` resolve common short aliases (`Minecraft`, `Gui`, `GameRenderer`, `LevelRenderer`, `ClientLevel`, `LocalPlayer`, `Connection`, `Screen`, `Entity`, `Player`) in addition to Mojang/Yarn/Intermediary FQCNs.
+- **Python Client & Stdio Bridge Upgrades**: Added `get_snapshot()`, `batch_call()`, and `list_tools()` helpers in `scripts/mcp_client.py`, fixed `host`/`bindHost` config discovery fallback, and added `Origin: http://127.0.0.1` header in `bridge/mcmcp_stdio_bridge.py`.
+- **Expanded JUnit Verification**: Added tests covering `initialize.instructions`, tool `annotations`, `resources/read`, `prompts/get`, fuzzy tool typo suggestions, and `isError` auto-hints.
 
 ## [1.1.0] - 2026-12-14
-- Security hardening: strict loopback Origin validation, constant-time Bearer token auth, 2 MB body cap, session pruning.
-- Persistent sandboxed Rhino JS scripts (manage_scripts) and SpongePowered Mixin inspector (inspect_mixins).
-- Zero-HUD clean gameplay default, zero-reflection packet capture hot path, F9 emergency kill switch.
-- Added JUnit security/sandbox test suite and 5 standalone Python live debugger scripts.
+
+### Security, Debugging, Scripting & Clean In-Game UX
+- **Security Hardening**: Strict loopback `Origin` validation blocking subdomain spoofing (e.g., `localhost.evil.com`, `127.0.0.1.attacker.io`), constant-time Bearer token verification, 2 MB HTTP body limit (`413`), and session pruning.
+- **Persistent Sandboxed JS Scripts (`manage_scripts`)**: Register, list, view logs, and stop persistent tick-based and packet-triggered Rhino JS hooks with enriched `ctx` metadata, `ClassShutter` sandbox enforcement, and instruction/timeout watchdogs.
+- **Mixin Inspector (`inspect_mixins`)**: Audit SpongePowered Mixins applied to target Minecraft classes and inspect loaded Fabric mods.
+- **Zero-HUD Clean Gameplay**: Disabled the in-game MCP HUD overlay by default (`showHudStatus: false`) so gameplay stays unobstructed while keeping 3D debug gizmos opt-in via `set_overlay`.
+- **Packet Inspector Optimization**: Zero-reflection field capture by default on the network hot path (`captureFields=false`) for minimal latency overhead.
+- **Emergency Kill Switch (`F9`)**: Instant client-side kill switch hotkey (`F9`) plus `/mcmcp stop` and `/mcmcp resume` commands.
+- **Automated Test & Python Debugger Suite**: Added JUnit 5 `McpCoreSecurityAndEngineTest` and standalone Python live debuggers (`scripts/mcp_client.py`, `debug_world_audit.py`, `debug_perf_profiler.py`, `debug_network_packets.py`, `debug_mixins_and_js.py`).
 
 ## [1.0.0] - 2026-12-14
-- Initial embedded localhost Streamable HTTP MCP Server for Minecraft 1.21.11 (Fabric) with 26 tools and Python stdio bridge.
+
+### Initial Release
+- Embedded localhost Streamable HTTP MCP Server (`http://127.0.0.1:25580/mcp`) inside Minecraft 1.21.11 Fabric client.
+- 26 initial MCP tools spanning World/Entity/Block/Chunk/GUI scanning, Universal Debugging (packets, logs, metrics, events, reflection, 3D overlays), Client Action Simulation (`look_at`, `control_key`, `move_to`, `interact_world`, `interact_gui`, `send_chat`, `capture_screenshot`), and sandboxed Mozilla Rhino JS execution (`run_script`).
+- Stdio-to-HTTP Python bridge (`bridge/mcmcp_stdio_bridge.py`) with auto-discovery of `config/mcmcp.json` across `.minecraft`, Modrinth App, and Prism Launcher.
+- Main-thread safe dispatcher (`MainThreadDispatcher`) with timeout protection and auto-generated Bearer token auth.

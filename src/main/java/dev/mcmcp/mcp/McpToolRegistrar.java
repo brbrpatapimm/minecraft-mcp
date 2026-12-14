@@ -1,7 +1,9 @@
 package dev.mcmcp.mcp;
 
+import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import dev.mcmcp.mcp.McpTool.Annotations;
 import dev.mcmcp.action.ActionSimulator;
 import dev.mcmcp.config.McpConfig;
 import dev.mcmcp.core.JsonUtil;
@@ -15,10 +17,11 @@ import dev.mcmcp.debug.VisualOverlayRenderer;
 import dev.mcmcp.scan.GuiInspector;
 import dev.mcmcp.scan.WorldScanner;
 import dev.mcmcp.script.ScriptEngineService;
+import net.minecraft.SharedConstants;
+
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
-import net.minecraft.class_155;
 
 public final class McpToolRegistrar {
     private McpToolRegistrar() {}
@@ -39,6 +42,147 @@ public final class McpToolRegistrar {
             ScriptEngineService scriptEngine,
             AtomicInteger activeScripts
     ) {
+        // 0. High-Efficiency Agentic Composite Tools
+        server.registerTool(new McpTool(
+                "get_snapshot",
+                "Fast 1-call compact situational awareness snapshot: world/dimension/weather/FPS, player pos/rot/HP/food/held items, crosshair target, open GUI summary, nearest entities, recent WARN/ERROR logs, and MCP safety/script flags. Prefer this first before calling multiple granular scan tools.",
+                schema(
+                        entry("nearbyRadius", JsonUtil.prop("number", "Radius in blocks for nearby entities (1-64, default: 16)")),
+                        entry("maxEntities", JsonUtil.prop("integer", "Max closest entities to include (0-30, default: 8)")),
+                        entry("includeInventory", JsonUtil.prop("boolean", "Include non-empty inventory slots (default: false)")),
+                        entry("includeRecentErrors", JsonUtil.prop("boolean", "Include up to 5 recent WARN/ERROR logs (default: true)"))
+                ),
+                args -> {
+                    JsonObject snap = worldScanner.getCompactSnapshot(args);
+                    JsonObject mcp = new JsonObject();
+                    mcp.addProperty("killSwitch", safetyGuard.isKillSwitchActive());
+                    mcp.addProperty("activeScripts", activeScripts.get());
+                    mcp.addProperty("persistentScripts", scriptEngine.getPersistentScriptCount());
+                    mcp.addProperty("packetCaptureEnabled", packetInspector.isCaptureEnabled());
+                    mcp.addProperty("allowInputSimulation", config.allowInputSimulation);
+                    snap.add("mcp", mcp);
+                    if (JsonUtil.getBool(args, "includeRecentErrors", true)) {
+                        JsonObject errLogs = logAppender.query("WARN", "", "", 0L, 5, true);
+                        if (errLogs.has("entries")) {
+                            snap.add("recentErrors", errLogs.get("entries"));
+                        }
+                    }
+                    return snap;
+                },
+                Annotations.READ_ONLY
+        ));
+
+        JsonObject callItemSchema = JsonUtil.schema(
+                mapOf(
+                        entry("name", JsonUtil.prop("string", "Registered MCP tool name to invoke (cannot be 'batch_call')")),
+                        entry("arguments", JsonUtil.prop("object", "Tool arguments object (optional)"))
+                ),
+                "name"
+        );
+        server.registerTool(new McpTool(
+                "batch_call",
+                "Execute up to 15 MCP tool calls sequentially in a single HTTP round-trip to cut latency and agent turns. Returns per-call ok/elapsedMs/data results.",
+                JsonUtil.schema(
+                        mapOf(
+                                entry("calls", JsonUtil.arrayProp("Ordered list of {name, arguments} tool invocations (max 15)", callItemSchema)),
+                                entry("stopOnError", JsonUtil.prop("boolean", "Stop executing remaining calls if a call fails (default: false)"))
+                        ),
+                        "calls"
+                ),
+                args -> {
+                    long batchT0 = System.nanoTime();
+                    if (!args.has("calls") || !args.get("calls").isJsonArray()) {
+                        return JsonUtil.error("Missing required array parameter 'calls'.", "Pass calls: [{name: 'get_snapshot', arguments: {}}].");
+                    }
+                    JsonArray calls = args.getAsJsonArray("calls");
+                    if (calls.isEmpty()) {
+                        return JsonUtil.error("'calls' array must contain at least 1 tool invocation.");
+                    }
+                    if (calls.size() > 15) {
+                        return JsonUtil.error("Too many calls in batch (max 15, got " + calls.size() + ").", "Split into smaller batches of <= 15 calls.");
+                    }
+                    boolean stopOnError = JsonUtil.getBool(args, "stopOnError", false);
+                    JsonArray results = new JsonArray();
+                    int succeeded = 0;
+                    int failed = 0;
+                    for (int i = 0; i < calls.size(); i++) {
+                        JsonElement el = calls.get(i);
+                        JsonObject itemRes = new JsonObject();
+                        itemRes.addProperty("index", i);
+                        if (!el.isJsonObject()) {
+                            itemRes.addProperty("ok", false);
+                            itemRes.addProperty("error", "Call entry must be an object with 'name' and optional 'arguments'.");
+                            results.add(itemRes);
+                            failed++;
+                            if (stopOnError) break;
+                            continue;
+                        }
+                        JsonObject callObj = el.getAsJsonObject();
+                        String name = JsonUtil.getString(callObj, "name", "").trim();
+                        itemRes.addProperty("name", name);
+                        if ("batch_call".equals(name)) {
+                            itemRes.addProperty("ok", false);
+                            itemRes.addProperty("error", "Nested batch_call is not permitted.");
+                            results.add(itemRes);
+                            failed++;
+                            if (stopOnError) break;
+                            continue;
+                        }
+                        McpTool target = server.getTool(name);
+                        if (target == null) {
+                            var suggestions = server.suggestToolNames(name, 3);
+                            String hint = suggestions.isEmpty() ? "" : " Did you mean: " + String.join(", ", suggestions) + "?";
+                            itemRes.addProperty("ok", false);
+                            itemRes.addProperty("error", "Unknown tool: '" + name + "'." + hint);
+                            results.add(itemRes);
+                            failed++;
+                            if (stopOnError) break;
+                            continue;
+                        }
+                        JsonObject callArgs = callObj.has("arguments") && callObj.get("arguments").isJsonObject()
+                                ? callObj.getAsJsonObject("arguments")
+                                : new JsonObject();
+                        long t0 = System.nanoTime();
+                        try {
+                            JsonElement data = target.handler().apply(callArgs);
+                            boolean isErr = McpHttpServer.isToolErrorPayload(data);
+                            if (isErr && data.isJsonObject()) {
+                                McpHttpServer.attachAutoHint(name, data.getAsJsonObject());
+                            }
+                            itemRes.addProperty("ok", !isErr);
+                            itemRes.addProperty("elapsedMs", JsonUtil.round3((System.nanoTime() - t0) / 1_000_000.0));
+                            itemRes.add("data", data);
+                            if (isErr) {
+                                failed++;
+                                results.add(itemRes);
+                                if (stopOnError) break;
+                            } else {
+                                succeeded++;
+                                results.add(itemRes);
+                            }
+                        } catch (Throwable t) {
+                            JsonObject errObj = JsonUtil.error(t.getClass().getSimpleName() + ": " + t.getMessage());
+                            McpHttpServer.attachAutoHint(name, errObj);
+                            itemRes.addProperty("ok", false);
+                            itemRes.addProperty("elapsedMs", JsonUtil.round3((System.nanoTime() - t0) / 1_000_000.0));
+                            itemRes.add("data", errObj);
+                            failed++;
+                            results.add(itemRes);
+                            if (stopOnError) break;
+                        }
+                    }
+                    JsonObject out = new JsonObject();
+                    out.addProperty("ok", failed == 0);
+                    out.addProperty("count", results.size());
+                    out.addProperty("succeeded", succeeded);
+                    out.addProperty("failed", failed);
+                    out.addProperty("elapsedMs", JsonUtil.round3((System.nanoTime() - batchT0) / 1_000_000.0));
+                    out.add("results", results);
+                    return out;
+                },
+                Annotations.SCRIPT_ACTION
+        ));
+
         // 1. Status & Control
         server.registerTool(new McpTool(
                 "get_status",
@@ -47,13 +191,15 @@ public final class McpToolRegistrar {
                 args -> {
                     JsonObject res = new JsonObject();
                     res.addProperty("ok", true);
-                    res.addProperty("minecraftVersion", class_155.method_16673().comp_4025());
+                    res.addProperty("minecraftVersion", SharedConstants.getCurrentVersion().name());
                     res.addProperty("endpoint", server.getEndpointUrl());
                     res.addProperty("toolCount", server.getToolCount());
                     res.addProperty("killSwitch", safetyGuard.isKillSwitchActive());
                     res.addProperty("totalRequests", safetyGuard.getTotalRequests());
                     res.addProperty("activeScripts", activeScripts.get());
+                    res.addProperty("persistentScripts", scriptEngine.getPersistentScriptCount());
                     res.addProperty("packetCaptureEnabled", packetInspector.isCaptureEnabled());
+                    res.addProperty("packetFieldCaptureEnabled", packetInspector.isCaptureFieldsEnabled());
 
                     JsonObject flags = new JsonObject();
                     flags.addProperty("allowInputSimulation", config.allowInputSimulation);
@@ -72,7 +218,7 @@ public final class McpToolRegistrar {
                 "safety_control",
                 "Control MCP kill switch and safety permissions (actions: status, stop, resume, set_flags).",
                 schema(
-                        entry("action", JsonUtil.prop("string", "Action: status | stop | resume | set_flags")),
+                        entry("action", JsonUtil.enumProp("Action to perform", "status", "stop", "resume", "set_flags")),
                         entry("allowInputSimulation", JsonUtil.prop("boolean", "Optional: enable/disable input simulation when action=set_flags")),
                         entry("allowScripts", JsonUtil.prop("boolean", "Optional: enable/disable JS script engine when action=set_flags")),
                         entry("allowReflection", JsonUtil.prop("boolean", "Optional: enable/disable reflection inspector when action=set_flags")),
@@ -113,24 +259,31 @@ public final class McpToolRegistrar {
                             return out;
                         }
                     }
-                }
+                },
+                Annotations.LOCAL_STATE
         ));
 
         // 2. World, Entity & GUI Scanning
         server.registerTool(new McpTool(
                 "get_player_state",
-                "Inspect full local player state: coordinates, rotation, velocity, health, hunger, status effects, hotbar, inventory, armor, and held items.",
+                "Inspect full local player state: coordinates, rotation, velocity, health, hunger, status effects, hotbar, inventory, armor, and held items (raw item components omitted by default for compact token output).",
                 schema(
-                        entry("includeInventory", JsonUtil.prop("boolean", "Include full 36-slot inventory & armor (default: true)"))
+                        entry("includeInventory", JsonUtil.prop("boolean", "Include full 36-slot inventory & armor (default: true)")),
+                        entry("includeRawComponents", JsonUtil.prop("boolean", "Include verbose raw DataComponent strings per item (default: false)"))
                 ),
-                worldScanner::getPlayerState
+                worldScanner::getPlayerState,
+                Annotations.READ_ONLY
         ));
 
         server.registerTool(new McpTool(
                 "get_world_info",
-                "Inspect current dimension, day/game time, weather, difficulty, game mode, server address, and online player list.",
-                JsonUtil.schema(Map.of()),
-                worldScanner::getWorldInfo
+                "Inspect current dimension, day/game time, weather, difficulty, server address, loaded chunks, entity count, and optional online player list (omitted by default to keep payload compact).",
+                schema(
+                        entry("includePlayers", JsonUtil.prop("boolean", "Include onlinePlayers array (default: false; onlinePlayerCount is always returned)")),
+                        entry("maxPlayers", JsonUtil.prop("integer", "Max players to include when includePlayers=true (0-250, default: 20)"))
+                ),
+                worldScanner::getWorldInfo,
+                Annotations.READ_ONLY
         ));
 
         server.registerTool(new McpTool(
@@ -216,7 +369,7 @@ public final class McpToolRegistrar {
                 "query_logs",
                 "Query live captured Log4j2 client logs (all mods & Minecraft) with level, logger, regex, incremental sinceId, or errors-only filtering.",
                 schema(
-                        entry("minLevel", JsonUtil.prop("string", "Minimum log level: TRACE | DEBUG | INFO | WARN | ERROR | FATAL (default: INFO)")),
+                        entry("minLevel", JsonUtil.enumProp("Minimum log level (default: INFO)", "TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL")),
                         entry("logger", JsonUtil.prop("string", "Substring filter on logger name")),
                         entry("regex", JsonUtil.prop("string", "Regex filter on log message/stacktrace")),
                         entry("sinceId", JsonUtil.prop("integer", "Return only entries with id > sinceId (default: 0)")),
@@ -244,8 +397,8 @@ public final class McpToolRegistrar {
                 "query_packets",
                 "Inspect live intercepted C2S/S2C Minecraft network packets, view packet rate stats, toggle capture, or clear the ring buffer.",
                 schema(
-                        entry("action", JsonUtil.prop("string", "Action: query (default) | stats | enable | disable | clear | set_fields")),
-                        entry("direction", JsonUtil.prop("string", "Filter direction: C2S | S2C | ALL (default: ALL)")),
+                        entry("action", JsonUtil.enumProp("Packet inspector action (default: query)", "query", "stats", "enable", "disable", "clear", "set_fields")),
+                        entry("direction", JsonUtil.enumProp("Filter direction (default: ALL)", "ALL", "C2S", "S2C")),
                         entry("name", JsonUtil.prop("string", "Substring filter on packet class/protocol name")),
                         entry("regex", JsonUtil.prop("string", "Regex filter on packet name or serialized fields")),
                         entry("sinceId", JsonUtil.prop("integer", "Return only packets with id > sinceId")),
@@ -341,10 +494,10 @@ public final class McpToolRegistrar {
 
         server.registerTool(new McpTool(
                 "inspect_class",
-                "Inspect any loaded Minecraft or third-party mod JVM class: superclass, interfaces, fields (with optional static values), and methods.",
+                "Inspect any loaded Minecraft or mod JVM class: superclass, interfaces, fields (with optional static values), and methods. Accepts short aliases (Minecraft, Gui, GameRenderer, LevelRenderer, ClientLevel, LocalPlayer, Connection, Screen, Entity, Player) plus Mojang/Yarn/Intermediary names.",
                 JsonUtil.schema(
                         mapOf(
-                                entry("className", JsonUtil.prop("string", "Fully qualified Java class name (e.g. 'net.minecraft.client.renderer.LevelRenderer')")),
+                                entry("className", JsonUtil.prop("string", "Short alias (e.g. 'Minecraft', 'Gui', 'LevelRenderer'), Mojang/Yarn FQCN, or Intermediary class name (e.g. 'net.minecraft.class_310')")),
                                 entry("includeStaticValues", JsonUtil.prop("boolean", "Read current static field values (default: true)")),
                                 entry("includeMethods", JsonUtil.prop("boolean", "Include method signatures (default: true)"))
                         ),
@@ -358,11 +511,27 @@ public final class McpToolRegistrar {
         ));
 
         server.registerTool(new McpTool(
+                "inspect_mixins",
+                "Inspect all SpongePowered Mixins applied to a target Minecraft or mod class: configured mixin classes, owning mod IDs, priorities, and @MixinMerged members. Accepts short aliases (Minecraft, Gui, GameRenderer, LevelRenderer, ClientLevel, LocalPlayer, Connection, Screen) plus Mojang/Yarn/Intermediary names.",
+                JsonUtil.schema(
+                        mapOf(
+                                entry("className", JsonUtil.prop("string", "Short alias (e.g. 'Gui', 'Minecraft'), Mojang/Yarn FQCN, or Intermediary class name (dot or slash format)")),
+                                entry("includeMergedMembers", JsonUtil.prop("boolean", "Also scan @MixinMerged methods/fields on the loaded class (default: true)"))
+                        ),
+                        "className"
+                ),
+                args -> reflection.inspectMixins(
+                        JsonUtil.getString(args, "className", ""),
+                        JsonUtil.getBool(args, "includeMergedMembers", true)
+                )
+        ));
+
+        server.registerTool(new McpTool(
                 "set_overlay",
                 "Draw live 3D debug gizmos in the Minecraft world (box, line, arrow, point, text3d) or 2D HUD text lines with custom hex color and TTL.",
                 schema(
                         entry("id", JsonUtil.prop("string", "Unique overlay ID (replaces existing overlay with same ID)")),
-                        entry("kind", JsonUtil.prop("string", "Overlay kind: box | line | arrow | point | text3d | hud (default: box)")),
+                        entry("kind", JsonUtil.enumProp("Overlay kind (default: box)", "box", "line", "arrow", "point", "text3d", "hud")),
                         entry("x", JsonUtil.prop("number", "Start/center X coordinate")),
                         entry("y", JsonUtil.prop("number", "Start/center Y coordinate")),
                         entry("z", JsonUtil.prop("number", "Start/center Z coordinate")),
@@ -376,14 +545,15 @@ public final class McpToolRegistrar {
                         entry("alwaysOnTop", JsonUtil.prop("boolean", "Render through walls (default: true)")),
                         entry("ttlMs", JsonUtil.prop("integer", "Time-to-live in milliseconds (0 = until cleared, default: 10000)"))
                 ),
-                overlay::setOverlay
+                overlay::setOverlay,
+                Annotations.LOCAL_STATE
         ));
 
         server.registerTool(new McpTool(
                 "clear_overlay",
                 "List or clear 3D world debug overlays and HUD lines.",
                 schema(
-                        entry("action", JsonUtil.prop("string", "Action: clear (default) | clear_all | list")),
+                        entry("action", JsonUtil.enumProp("Action (default: clear)", "clear", "clear_all", "list")),
                         entry("id", JsonUtil.prop("string", "Overlay ID to remove when action=clear (omit to clear all)"))
                 ),
                 args -> {
@@ -396,7 +566,8 @@ public final class McpToolRegistrar {
                         return JsonUtil.ok("Cleared all visual overlays and HUD lines.");
                     }
                     return overlay.clearOverlay(args);
-                }
+                },
+                Annotations.LOCAL_STATE
         ));
 
         // 4. Client Action Simulation
@@ -418,14 +589,15 @@ public final class McpToolRegistrar {
                         getNullableDouble(args, "y"),
                         getNullableDouble(args, "z"),
                         getNullableInt(args, "entityId")
-                )
+                ),
+                Annotations.WORLD_ACTION
         ));
 
         server.registerTool(new McpTool(
                 "control_key",
                 "Simulate Minecraft keybinds safely via KeyMapping hooks: press, hold (timed or indefinite), release, or release_all.",
                 schema(
-                        entry("action", JsonUtil.prop("string", "Action: press | hold | release | release_all (default: press)")),
+                        entry("action", JsonUtil.enumProp("Key simulation action (default: press)", "press", "hold", "release", "release_all")),
                         entry("key", JsonUtil.prop("string", "Key alias or KeyMapping name: forward | back | left | right | jump | sneak | sprint | attack | use | pick | drop | swap | inventory | chat | hotbar_1..9")),
                         entry("durationTicks", JsonUtil.prop("integer", "Ticks to hold when action=hold (-1 = hold until released, default: 20)"))
                 ),
@@ -433,7 +605,8 @@ public final class McpToolRegistrar {
                         JsonUtil.getString(args, "action", "press"),
                         JsonUtil.getString(args, "key", ""),
                         JsonUtil.getInt(args, "durationTicks", 20)
-                )
+                ),
+                Annotations.WORLD_ACTION
         ));
 
         server.registerTool(new McpTool(
@@ -458,20 +631,21 @@ public final class McpToolRegistrar {
                         JsonUtil.getBool(args, "sprint", false),
                         JsonUtil.getBool(args, "autoJump", true),
                         JsonUtil.getBool(args, "cancel", false)
-                )
+                ),
+                Annotations.WORLD_ACTION
         ));
 
         server.registerTool(new McpTool(
                 "interact_world",
                 "Perform world interactions: attack_entity, interact_entity, use_block, break_block, use_item, attack, pick_block, or select_slot.",
                 schema(
-                        entry("action", JsonUtil.prop("string", "Action: attack | use_item | pick_block | select_slot | attack_entity | interact_entity | use_block | break_block")),
+                        entry("action", JsonUtil.enumProp("World interaction action", "attack", "use_item", "pick_block", "select_slot", "attack_entity", "interact_entity", "use_block", "break_block")),
                         entry("entityId", JsonUtil.prop("integer", "Target entity ID for attack_entity / interact_entity")),
                         entry("x", JsonUtil.prop("integer", "Target block X for use_block / break_block")),
                         entry("y", JsonUtil.prop("integer", "Target block Y for use_block / break_block")),
                         entry("z", JsonUtil.prop("integer", "Target block Z for use_block / break_block")),
-                        entry("face", JsonUtil.prop("string", "Block face: up | down | north | south | east | west (default: up)")),
-                        entry("hand", JsonUtil.prop("string", "Hand: main | off (default: main)")),
+                        entry("face", JsonUtil.enumProp("Block face (default: up)", "up", "down", "north", "south", "east", "west")),
+                        entry("hand", JsonUtil.enumProp("Hand (default: main)", "main", "off")),
                         entry("hotbarSlot", JsonUtil.prop("integer", "Hotbar slot index 0-8 for select_slot"))
                 ),
                 args -> actionSimulator.interactWorld(
@@ -483,19 +657,20 @@ public final class McpToolRegistrar {
                         JsonUtil.getString(args, "face", "up"),
                         JsonUtil.getString(args, "hand", "main"),
                         getNullableInt(args, "hotbarSlot")
-                )
+                ),
+                Annotations.WORLD_ACTION
         ));
 
         server.registerTool(new McpTool(
                 "interact_gui",
                 "Interact with an open Minecraft GUI/Screen: click_pos, click_slot, type_text, press_key, or close.",
                 schema(
-                        entry("action", JsonUtil.prop("string", "Action: click_pos | click_slot | type_text | press_key | close")),
+                        entry("action", JsonUtil.enumProp("GUI interaction action", "click_pos", "click_slot", "type_text", "press_key", "close")),
                         entry("x", JsonUtil.prop("number", "GUI-scaled X coordinate for click_pos")),
                         entry("y", JsonUtil.prop("number", "GUI-scaled Y coordinate for click_pos")),
                         entry("button", JsonUtil.prop("integer", "Mouse button (0=left, 1=right, 2=middle)")),
                         entry("slotIndex", JsonUtil.prop("integer", "Container slot index for click_slot")),
-                        entry("clickType", JsonUtil.prop("string", "Slot click type: PICKUP | QUICK_MOVE | SWAP | CLONE | THROW | QUICK_CRAFT | PICKUP_ALL")),
+                        entry("clickType", JsonUtil.enumProp("Slot click type (default: PICKUP)", "PICKUP", "QUICK_MOVE", "SWAP", "CLONE", "THROW", "QUICK_CRAFT", "PICKUP_ALL")),
                         entry("keyCode", JsonUtil.prop("integer", "GLFW key code for press_key (e.g. 256=ESC, 257=ENTER)")),
                         entry("modifiers", JsonUtil.prop("integer", "GLFW modifier bitmask (default: 0)")),
                         entry("text", JsonUtil.prop("string", "Text to type for type_text"))
@@ -510,7 +685,8 @@ public final class McpToolRegistrar {
                         getNullableInt(args, "keyCode"),
                         getNullableInt(args, "modifiers"),
                         JsonUtil.getString(args, "text", "")
-                )
+                ),
+                Annotations.WORLD_ACTION
         ));
 
         server.registerTool(new McpTool(
@@ -520,7 +696,8 @@ public final class McpToolRegistrar {
                         mapOf(entry("message", JsonUtil.prop("string", "Chat message or /command (e.g. '/tp @s 0 100 0' or 'hello')"))),
                         "message"
                 ),
-                args -> actionSimulator.sendChat(JsonUtil.getString(args, "message", ""))
+                args -> actionSimulator.sendChat(JsonUtil.getString(args, "message", "")),
+                Annotations.WORLD_ACTION
         ));
 
         server.registerTool(new McpTool(
@@ -535,7 +712,7 @@ public final class McpToolRegistrar {
         // 5. Sandboxed Live JS Scripting
         server.registerTool(new McpTool(
                 "run_script",
-                "Execute sandboxed JavaScript (Rhino) on the Minecraft client thread with built-in globals: mc, player, level, world, gui, packets, events, logs, metrics, overlay, reflect, console. Guarded by ClassShutter, instruction quota, and timeout.",
+                "Execute one-shot sandboxed JavaScript (Rhino) on the Minecraft client thread with built-in globals: mc, player, level, screen, world, gui, packets, events, logs, profiler, overlay, reflect, console. Guarded by hardened ClassShutter, instruction quota, and timeout.",
                 JsonUtil.schema(
                         mapOf(
                                 entry("code", JsonUtil.prop("string", "JavaScript source code to evaluate; the last expression value is returned as JSON.")),
@@ -553,8 +730,145 @@ public final class McpToolRegistrar {
                     } finally {
                         activeScripts.decrementAndGet();
                     }
+                },
+                Annotations.SCRIPT_ACTION
+        ));
+
+        server.registerTool(new McpTool(
+                "manage_scripts",
+                "Register, list, inspect logs, or stop persistent background sandboxed JS scripts triggered on every N client ticks or matching network packets. Enriched ctx always includes {scriptId, trigger, tick, runCount, timestampMs} (plus packet fields on packet triggers).",
+                schema(
+                        entry("action", JsonUtil.enumProp("Script lifecycle action (default: list)", "register", "list", "stop", "stop_all", "logs")),
+                        entry("id", JsonUtil.prop("string", "Unique script ID (required for register, stop, logs)")),
+                        entry("trigger", JsonUtil.enumProp("Trigger type for register (default: tick)", "tick", "packet")),
+                        entry("code", JsonUtil.prop("string", "JavaScript function body receiving enriched 'ctx' ({scriptId, trigger, tick, runCount, timestampMs, ...}) for action=register")),
+                        entry("intervalTicks", JsonUtil.prop("integer", "Run every N client ticks when trigger=tick (1-1200, default: 20)")),
+                        entry("packetFilter", JsonUtil.prop("string", "Optional substring filter on packetId/className when trigger=packet")),
+                        entry("budgetMs", JsonUtil.prop("integer", "Max execution time per invocation in ms (5-50, default: 15)"))
+                ),
+                args -> {
+                    String action = JsonUtil.getString(args, "action", "list").toLowerCase();
+                    return switch (action) {
+                        case "register" -> scriptEngine.registerPersistentScript(
+                                JsonUtil.getString(args, "id", ""),
+                                JsonUtil.getString(args, "trigger", "tick"),
+                                JsonUtil.getString(args, "code", ""),
+                                JsonUtil.getInt(args, "intervalTicks", 20),
+                                JsonUtil.getString(args, "packetFilter", ""),
+                                JsonUtil.getInt(args, "budgetMs", 15)
+                        );
+                        case "stop" -> scriptEngine.stopPersistentScript(JsonUtil.getString(args, "id", ""));
+                        case "stop_all" -> {
+                            scriptEngine.stopAllPersistentScripts();
+                            yield JsonUtil.ok("Stopped all persistent background scripts.");
+                        }
+                        case "logs" -> scriptEngine.getPersistentScriptLogs(JsonUtil.getString(args, "id", ""));
+                        default -> scriptEngine.listPersistentScripts();
+                    };
+                },
+                Annotations.SCRIPT_ACTION
+        ));
+
+        // 6. MCP Resources & Prompts for Instant Agent Orientation
+        server.registerResource(new McpHttpServer.McpResource(
+                "minecraft://snapshot",
+                "Live Game Snapshot",
+                "Compact live JSON snapshot of world, player, crosshair, open GUI, nearby entities, and MCP status.",
+                "application/json",
+                () -> JsonUtil.COMPACT_GSON.toJson(server.getTool("get_snapshot").handler().apply(new JsonObject()))
+        ));
+        server.registerResource(new McpHttpServer.McpResource(
+                "minecraft://status",
+                "MCP Server Status",
+                "Current MCP server version, endpoint, safety flags, kill switch, and active script counts.",
+                "application/json",
+                () -> JsonUtil.COMPACT_GSON.toJson(server.getTool("get_status").handler().apply(new JsonObject()))
+        ));
+        server.registerResource(new McpHttpServer.McpResource(
+                "minecraft://guide",
+                "Agent Quickstart Guide",
+                "Concise workflow cheat sheet: fast-start tools, batching, reflection aliases, JS globals, and safety rules.",
+                "text/markdown",
+                () -> "# Minecraft Universal MCP v1.2 — Agent Quickstart\n\n" +
+                        "1. **Start with `get_snapshot`**: 1 call gives world, player, crosshair, open GUI, nearby entities, recent errors, and MCP flags (~400 tokens).\n" +
+                        "2. **Batch with `batch_call`**: Combine up to 15 read/debug/action calls in 1 round-trip.\n" +
+                        "3. **Compact Defaults**: `get_world_info` omits `onlinePlayers` unless `includePlayers=true`; `get_player_state` omits raw item components unless `includeRawComponents=true`.\n" +
+                        "4. **Reflection Aliases**: `inspect_class` & `inspect_mixins` resolve `Minecraft`, `Gui`, `GameRenderer`, `LevelRenderer`, `ClientLevel`, `LocalPlayer`, `Connection`, `Screen`, `Entity`, `Player`, plus Mojang/Yarn/Intermediary FQCNs.\n" +
+                        "5. **Live JS Scripting**: `run_script` globals: `mc, player, level, screen, world, gui, packets, events, logs, profiler, overlay, reflect, console`. `manage_scripts` callbacks receive enriched `ctx = {scriptId, trigger, tick, runCount, timestampMs, ...}`.\n" +
+                        "6. **Safety**: `readOnlyHint: true` tools never mutate game state. Press `F9` or call `safety_control(action='stop')` for emergency halt.\n"
+        ));
+
+        server.registerPrompt(new McpHttpServer.McpPrompt(
+                "debug_performance",
+                "Diagnose client FPS drops, frame-time spikes, chunk hotspots, and GC/entity bottlenecks in minimal turns.",
+                new JsonArray(),
+                pArgs -> singleUserPrompt(
+                        "Run a fast Minecraft client performance audit using batch_call with: " +
+                        "[get_snapshot, get_metrics, get_chunk_summary, query_logs(errorsOnly=true, limit=20)]. " +
+                        "Identify frame-time p95/p99 bottlenecks, heap/GC pressure, top entity types, chunk hotspots, and WARN/ERROR spam, then suggest concrete fixes."
+                )
+        ));
+        server.registerPrompt(new McpHttpServer.McpPrompt(
+                "debug_mixins_and_mods",
+                "Inspect loaded Fabric mods and applied SpongePowered Mixins on a target Minecraft class.",
+                promptArgs("targetClass", "Short alias (e.g. Gui, Minecraft, LevelRenderer) or FQCN to inspect", true),
+                pArgs -> {
+                    String cls = JsonUtil.getString(pArgs, "targetClass", "Gui");
+                    return singleUserPrompt(
+                            "Investigate mod mixins affecting '" + cls + "' using batch_call: " +
+                            "[inspect_mixins(className='" + cls + "'), inspect_class(className='" + cls + "', includeStaticValues=false), list_mods()]. " +
+                            "Summarize owning mods, mixin priorities, merged members, and any potential conflicts."
+                    );
                 }
         ));
+        server.registerPrompt(new McpHttpServer.McpPrompt(
+                "inspect_network_packets",
+                "Capture and analyze live C2S/S2C Minecraft network packets safely.",
+                promptArgs("filter", "Optional packet name substring filter", false),
+                pArgs -> {
+                    String filter = JsonUtil.getString(pArgs, "filter", "");
+                    return singleUserPrompt(
+                            "Enable packet capture with query_packets(action='enable'), inspect traffic rates via query_packets(action='stats'), " +
+                            "and query matching packets" + (filter.isBlank() ? "" : " filtered by '" + filter + "'") + ". " +
+                            "Remember to call query_packets(action='disable') when finished to avoid overhead."
+                    );
+                }
+        ));
+        server.registerPrompt(new McpHttpServer.McpPrompt(
+                "author_live_script",
+                "Write and test a safe sandboxed Rhino JS script (one-shot or persistent tick/packet hook).",
+                promptArgs("goal", "What the live JS script should observe or automate", true),
+                pArgs -> {
+                    String goal = JsonUtil.getString(pArgs, "goal", "inspect nearby entities");
+                    return singleUserPrompt(
+                            "Author a safe sandboxed JS script for Minecraft Universal MCP to: " + goal + ". " +
+                            "Use run_script for one-shot queries or manage_scripts(action='register') for tick/packet hooks (ctx provides scriptId, trigger, tick, runCount, timestampMs). " +
+                            "Test it live, verify zero errors in logs, and clean up temporary scripts when done."
+                    );
+                }
+        ));
+    }
+
+    private static JsonArray promptArgs(String name, String description, boolean required) {
+        JsonArray arr = new JsonArray();
+        JsonObject arg = new JsonObject();
+        arg.addProperty("name", name);
+        arg.addProperty("description", description);
+        arg.addProperty("required", required);
+        arr.add(arg);
+        return arr;
+    }
+
+    private static JsonArray singleUserPrompt(String text) {
+        JsonArray msgs = new JsonArray();
+        JsonObject msg = new JsonObject();
+        msg.addProperty("role", "user");
+        JsonObject content = new JsonObject();
+        content.addProperty("type", "text");
+        content.addProperty("text", text);
+        msg.add("content", content);
+        msgs.add(msg);
+        return msgs;
     }
 
     @SafeVarargs

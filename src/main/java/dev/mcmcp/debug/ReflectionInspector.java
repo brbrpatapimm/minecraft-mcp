@@ -6,15 +6,20 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
 import dev.mcmcp.config.McpConfig;
+import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.MainThreadDispatcher;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.loader.api.ModContainer;
 import net.fabricmc.loader.api.metadata.ModMetadata;
-import net.minecraft.class_310;
+import net.minecraft.client.Minecraft;
+
+import java.lang.annotation.Annotation;
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
+import java.security.CodeSource;
+import java.util.LinkedHashMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
@@ -205,7 +210,7 @@ public final class ReflectionInspector {
     }
 
     private Object resolveRoot(String rootSeg) {
-        class_310 mc = class_310.method_1551();
+        Minecraft mc = Minecraft.getInstance();
         String base = rootSeg;
         String indexKey = null;
         Matcher m = INDEX_SEGMENT.matcher(rootSeg);
@@ -216,17 +221,17 @@ public final class ReflectionInspector {
 
         Object obj = switch (base.toLowerCase(Locale.ROOT)) {
             case "minecraft", "mc" -> mc;
-            case "player" -> mc.field_1724;
-            case "level", "world" -> mc.field_1687;
-            case "screen" -> mc.field_1755;
-            case "options" -> mc.field_1690;
-            case "gamerenderer" -> mc.field_1773;
-            case "levelrenderer" -> mc.field_1769;
-            case "gamemode" -> mc.field_1761;
-            case "connection" -> mc.method_1562();
-            case "camera" -> mc.method_1560();
-            case "hitresult" -> mc.field_1765;
-            case "gui" -> mc.field_1705;
+            case "player" -> mc.player;
+            case "level", "world" -> mc.level;
+            case "screen" -> mc.screen;
+            case "options" -> mc.options;
+            case "gamerenderer" -> mc.gameRenderer;
+            case "levelrenderer" -> mc.levelRenderer;
+            case "gamemode" -> mc.gameMode;
+            case "connection" -> mc.getConnection();
+            case "camera" -> mc.getCameraEntity();
+            case "hitresult" -> mc.hitResult;
+            case "gui" -> mc.gui;
             case "fabricloader", "loader" -> FabricLoader.getInstance();
             default -> throw new IllegalArgumentException("Unknown root '" + base + "'. Valid roots: minecraft, player, level, screen, options, gameRenderer, levelRenderer, gameMode, connection, camera, hitResult, gui, fabricLoader, or class:<FQCN>");
         };
@@ -301,12 +306,68 @@ public final class ReflectionInspector {
         return null;
     }
 
+    private static final Map<String, String> COMMON_CLASS_ALIASES = Map.ofEntries(
+            Map.entry("minecraft", "net.minecraft.class_310"),
+            Map.entry("minecraftclient", "net.minecraft.class_310"),
+            Map.entry("net.minecraft.client.minecraft", "net.minecraft.class_310"),
+            Map.entry("net.minecraft.client.minecraftclient", "net.minecraft.class_310"),
+            Map.entry("gui", "net.minecraft.class_329"),
+            Map.entry("ingamehud", "net.minecraft.class_329"),
+            Map.entry("net.minecraft.client.gui.gui", "net.minecraft.class_329"),
+            Map.entry("net.minecraft.client.gui.hud.ingamehud", "net.minecraft.class_329"),
+            Map.entry("gamerenderer", "net.minecraft.class_757"),
+            Map.entry("net.minecraft.client.renderer.gamerenderer", "net.minecraft.class_757"),
+            Map.entry("guirenderer", "net.minecraft.class_11228"),
+            Map.entry("net.minecraft.client.gui.render.guirenderer", "net.minecraft.class_11228"),
+            Map.entry("levelrenderer", "net.minecraft.class_761"),
+            Map.entry("worldrenderer", "net.minecraft.class_761"),
+            Map.entry("net.minecraft.client.renderer.levelrenderer", "net.minecraft.class_761"),
+            Map.entry("clientlevel", "net.minecraft.class_638"),
+            Map.entry("clientworld", "net.minecraft.class_638"),
+            Map.entry("net.minecraft.client.multiplayer.clientlevel", "net.minecraft.class_638"),
+            Map.entry("localplayer", "net.minecraft.class_746"),
+            Map.entry("clientplayerentity", "net.minecraft.class_746"),
+            Map.entry("net.minecraft.client.player.localplayer", "net.minecraft.class_746"),
+            Map.entry("connection", "net.minecraft.class_2535"),
+            Map.entry("clientconnection", "net.minecraft.class_2535"),
+            Map.entry("net.minecraft.network.connection", "net.minecraft.class_2535"),
+            Map.entry("clientpacketlistener", "net.minecraft.class_634"),
+            Map.entry("net.minecraft.client.multiplayer.clientpacketlistener", "net.minecraft.class_634"),
+            Map.entry("options", "net.minecraft.class_315"),
+            Map.entry("net.minecraft.client.options", "net.minecraft.class_315"),
+            Map.entry("screen", "net.minecraft.class_437"),
+            Map.entry("net.minecraft.client.gui.screens.screen", "net.minecraft.class_437"),
+            Map.entry("entity", "net.minecraft.class_1297"),
+            Map.entry("net.minecraft.world.entity.entity", "net.minecraft.class_1297"),
+            Map.entry("livingentity", "net.minecraft.class_1309"),
+            Map.entry("net.minecraft.world.entity.livingentity", "net.minecraft.class_1309"),
+            Map.entry("player", "net.minecraft.class_1657"),
+            Map.entry("net.minecraft.world.entity.player.player", "net.minecraft.class_1657")
+    );
+
     private static Class<?> loadClass(String name) {
+        ClassLoader cl = Thread.currentThread().getContextClassLoader();
         try {
-            return Class.forName(name, false, Thread.currentThread().getContextClassLoader());
-        } catch (ClassNotFoundException e) {
-            throw new IllegalArgumentException("Class not found: " + name, e);
+            return Class.forName(name, false, cl);
+        } catch (ClassNotFoundException ignored) {}
+
+        try {
+            var resolver = FabricLoader.getInstance().getMappingResolver();
+            String mapped = resolver.mapClassName("intermediary", name);
+            if (mapped != null && !mapped.equals(name)) {
+                try {
+                    return Class.forName(mapped, false, cl);
+                } catch (ClassNotFoundException ignored) {}
+            }
+        } catch (Throwable ignored) {}
+
+        String alias = COMMON_CLASS_ALIASES.get(name.trim().toLowerCase(Locale.ROOT));
+        if (alias != null) {
+            try {
+                return Class.forName(alias, false, cl);
+            } catch (ClassNotFoundException ignored) {}
         }
+        throw new IllegalArgumentException("Class not found: " + name + " (tip: use Intermediary name like net.minecraft.class_310 or a short alias like Minecraft, Gui, GameRenderer, LevelRenderer, ClientLevel, Connection)");
     }
 
     private JsonObject inspectClassStaticFields(Class<?> cls, int depth, int maxItems) {
@@ -445,6 +506,235 @@ public final class ReflectionInspector {
         } finally {
             visited.remove(obj);
         }
+    }
+
+        public JsonObject inspectMixins(String className, boolean includeMergedMembers) {
+        if (!config.allowReflection) {
+            throw new IllegalStateException("Reflection inspection is disabled in config/mcmcp.json (allowReflection=false)");
+        }
+        if (className == null || className.isBlank()) {
+            throw new IllegalArgumentException("Parameter 'className' is required.");
+        }
+        String requestedName = className.trim().replace('/', '.');
+
+        return dispatcher.call(() -> {
+            Class<?> resolvedCls = null;
+            String loadError = null;
+            try {
+                resolvedCls = loadClass(requestedName);
+            } catch (Throwable t) {
+                loadError = t.getClass().getSimpleName() + ": " + t.getMessage();
+            }
+            String dotName = resolvedCls != null ? resolvedCls.getName() : requestedName;
+            String internalName = dotName.replace('.', '/');
+
+            JsonObject res = new JsonObject();
+            res.addProperty("ok", true);
+            res.addProperty("requestedClass", requestedName);
+            res.addProperty("targetClass", dotName);
+            res.addProperty("internalName", internalName);
+
+            JsonArray configuredMixins = new JsonArray();
+            Map<String, String> modByJarName = buildModJarIndex();
+
+            try {
+                Class<?> mixinsCls = Class.forName("org.spongepowered.asm.mixin.Mixins", false, ReflectionInspector.class.getClassLoader());
+                Method getConfigs = mixinsCls.getMethod("getConfigs");
+                Object configsObj = getConfigs.invoke(null);
+                if (configsObj instanceof Iterable<?> configs) {
+                    for (Object cfgWrapper : configs) {
+                        if (cfgWrapper == null) continue;
+                        String cfgName = invokeNoArgString(cfgWrapper, "getName");
+                        Object rawConfig = invokeNoArg(cfgWrapper, "getConfig");
+                        if (rawConfig == null) continue;
+                        Field mappingField = findDeclaredField(rawConfig.getClass(), "mixinMapping");
+                        if (mappingField == null) continue;
+                        mappingField.setAccessible(true);
+                        Object mapObj = mappingField.get(rawConfig);
+                        if (!(mapObj instanceof Map<?, ?> mapping)) continue;
+
+                        Object listObj = mapping.get(internalName);
+                        if (listObj == null) listObj = mapping.get(dotName);
+                        if (listObj instanceof Iterable<?> mixinInfos) {
+                            for (Object info : mixinInfos) {
+                                if (info == null) continue;
+                                JsonObject mo = new JsonObject();
+                                String mixinClass = invokeNoArgString(info, "getClassName");
+                                mo.addProperty("mixinClass", mixinClass);
+                                mo.addProperty("config", cfgName);
+                                Object prio = invokeNoArg(info, "getPriority");
+                                if (prio instanceof Number n) {
+                                    mo.addProperty("priority", n.intValue());
+                                }
+                                String ownerMod = resolveOwnerMod(mixinClass, cfgName, modByJarName);
+                                if (ownerMod != null) {
+                                    mo.addProperty("ownerMod", ownerMod);
+                                }
+                                configuredMixins.add(mo);
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable t) {
+                res.addProperty("configScanNote", "Mixin config inspection partial: " + t.getClass().getSimpleName() + ": " + t.getMessage());
+            }
+
+            JsonArray mergedMembers = new JsonArray();
+            Map<String, JsonObject> appliedByMixin = new LinkedHashMap<>();
+            int totalMergedCount = 0;
+            if (resolvedCls != null) {
+                res.addProperty("classLoaded", true);
+                for (Method m : resolvedCls.getDeclaredMethods()) {
+                    JsonObject ann = extractMixinMergedAnnotation(m.getDeclaredAnnotations(), m.getName(), "method");
+                    if (ann != null) {
+                        totalMergedCount++;
+                        recordAppliedMixin(appliedByMixin, ann, modByJarName);
+                        if (includeMergedMembers) mergedMembers.add(ann);
+                    }
+                }
+                for (Field f : resolvedCls.getDeclaredFields()) {
+                    JsonObject ann = extractMixinMergedAnnotation(f.getDeclaredAnnotations(), f.getName(), "field");
+                    if (ann != null) {
+                        totalMergedCount++;
+                        recordAppliedMixin(appliedByMixin, ann, modByJarName);
+                        if (includeMergedMembers) mergedMembers.add(ann);
+                    }
+                }
+            } else {
+                res.addProperty("classLoaded", false);
+                res.addProperty("loadError", loadError != null ? loadError : "Class not loaded");
+            }
+
+            JsonArray appliedMixins = new JsonArray();
+            for (JsonObject entry : appliedByMixin.values()) {
+                appliedMixins.add(entry);
+            }
+            res.addProperty("configuredMixinCount", configuredMixins.size());
+            res.add("configuredMixins", configuredMixins);
+            res.addProperty("appliedMixinCount", appliedMixins.size());
+            res.add("appliedMixins", appliedMixins);
+            res.addProperty("mergedMemberCount", totalMergedCount);
+            if (includeMergedMembers) {
+                res.add("mergedMembers", mergedMembers);
+            }
+            return res;
+        });
+    }
+
+    private static void recordAppliedMixin(Map<String, JsonObject> appliedByMixin, JsonObject ann, Map<String, String> modByJarName) {
+        String mixinCls = JsonUtil.getString(ann, "mixinClass", "");
+        if (mixinCls.isBlank()) return;
+        JsonObject existing = appliedByMixin.get(mixinCls);
+        if (existing == null) {
+            existing = new JsonObject();
+            existing.addProperty("mixinClass", mixinCls);
+            if (ann.has("priority")) {
+                existing.addProperty("priority", ann.get("priority").getAsInt());
+            }
+            String ownerMod = resolveOwnerMod(mixinCls, null, modByJarName);
+            if (ownerMod != null) {
+                existing.addProperty("ownerMod", ownerMod);
+            }
+            existing.addProperty("mergedMembers", 1);
+            appliedByMixin.put(mixinCls, existing);
+        } else {
+            existing.addProperty("mergedMembers", existing.get("mergedMembers").getAsInt() + 1);
+        }
+    }
+
+    private static JsonObject extractMixinMergedAnnotation(Annotation[] annotations, String memberName, String memberKind) {
+        for (Annotation ann : annotations) {
+            if (!"org.spongepowered.asm.mixin.transformer.meta.MixinMerged".equals(ann.annotationType().getName())) {
+                continue;
+            }
+            JsonObject o = new JsonObject();
+            o.addProperty("memberKind", memberKind);
+            o.addProperty("memberName", memberName);
+            String mixin = invokeNoArgString(ann, "mixin");
+            o.addProperty("mixinClass", mixin != null ? mixin : "");
+            Object prio = invokeNoArg(ann, "priority");
+            if (prio instanceof Number n) {
+                o.addProperty("priority", n.intValue());
+            }
+            return o;
+        }
+        return null;
+    }
+
+    private static Map<String, String> buildModJarIndex() {
+        Map<String, String> map = new LinkedHashMap<>();
+        try {
+            for (ModContainer mod : FabricLoader.getInstance().getAllMods()) {
+                String modId = mod.getMetadata().getId();
+                for (var root : mod.getRootPaths()) {
+                    map.put(root.toString().toLowerCase(Locale.ROOT), modId);
+                }
+                mod.getOrigin().getPaths().forEach(p -> {
+                    if (p.getFileName() != null) {
+                        map.put(p.getFileName().toString().toLowerCase(Locale.ROOT), modId);
+                    }
+                });
+            }
+        } catch (Throwable ignored) {
+        }
+        return map;
+    }
+
+    private static String resolveOwnerMod(String mixinClass, String cfgName, Map<String, String> modByJarName) {
+        if (mixinClass != null && !mixinClass.isBlank()) {
+            try {
+                Class<?> cls = Class.forName(mixinClass.replace('/', '.'), false, ReflectionInspector.class.getClassLoader());
+                CodeSource cs = cls.getProtectionDomain() != null ? cls.getProtectionDomain().getCodeSource() : null;
+                if (cs != null && cs.getLocation() != null) {
+                    String loc = cs.getLocation().getPath().toLowerCase(Locale.ROOT);
+                    for (Map.Entry<String, String> e : modByJarName.entrySet()) {
+                        if (loc.endsWith("/" + e.getKey()) || loc.contains(e.getKey())) {
+                            return e.getValue();
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        if (cfgName != null) {
+            String base = cfgName.toLowerCase(Locale.ROOT)
+                    .replace(".mixins.json", "")
+                    .replace("-mixins.json", "")
+                    .replace(".json", "");
+            for (ModContainer mod : FabricLoader.getInstance().getAllMods()) {
+                if (mod.getMetadata().getId().equalsIgnoreCase(base)) {
+                    return mod.getMetadata().getId();
+                }
+            }
+        }
+        return null;
+    }
+
+    private static Object invokeNoArg(Object target, String methodName) {
+        try {
+            Method m = target.getClass().getMethod(methodName);
+            m.setAccessible(true);
+            return m.invoke(target);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static String invokeNoArgString(Object target, String methodName) {
+        Object val = invokeNoArg(target, methodName);
+        return val != null ? String.valueOf(val) : null;
+    }
+
+    private static Field findDeclaredField(Class<?> cls, String name) {
+        Class<?> cur = cls;
+        while (cur != null && cur != Object.class) {
+            try {
+                return cur.getDeclaredField(name);
+            } catch (NoSuchFieldException ignored) {
+                cur = cur.getSuperclass();
+            }
+        }
+        return null;
     }
 
     private static String safeToString(Object obj) {
