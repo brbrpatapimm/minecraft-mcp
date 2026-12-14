@@ -1,0 +1,31 @@
+# Gradle & Loom build outputs
+.gradle/
+build/
+run/
+out/
+logs/
+*.log
+
+# Java & IDE
+*.class
+*.iml
+.idea/
+.vscode/
+.classpath
+.project
+.settings/
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Runtime secrets & local Minecraft config
+mcmcp.json
+config/mcmcp.json
+.env
+.env.*
+
+# OS artifacts
+.DS_Store
+Thumbs.db

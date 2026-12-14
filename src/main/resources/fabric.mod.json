@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "id": "mcmcp",
+  "version": "${version}",
+  "name": "Minecraft Universal MCP",
+  "description": "Embedded localhost MCP Server for universal Minecraft 1.21.11 client debugging, world/entity/GUI scanning, packet/event/log inspection, input simulation, and live JS scripting.",
+  "authors": [
+    "Minecraft MCP"
+  ],
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "dev.mcmcp.MinecraftMcpMod"
+    ]
+  },
+  "mixins": [
+    "mcmcp.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.18.0",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
