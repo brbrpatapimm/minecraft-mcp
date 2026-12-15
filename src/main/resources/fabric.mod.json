@@ -3,11 +3,17 @@
   "id": "mcmcp",
   "version": "${version}",
   "name": "Minecraft Universal MCP",
-  "description": "Embedded localhost MCP Server for universal Minecraft 1.21.11 client debugging, world/entity/GUI scanning, packet/event/log inspection, input simulation, and live JS scripting.",
+  "description": "Localhost Model Context Protocol (MCP) developer server inside Minecraft 1.21.11 Fabric for AI-assisted mod debugging, world/HUD inspection, packet/mixin analysis, UI/E2E testing, and sandboxed Rhino JS.",
   "authors": [
-    "Minecraft MCP"
+    "brbrpatapimm"
   ],
+  "contact": {
+    "homepage": "https://github.com/brbrpatapimm/minecraft-mcp",
+    "sources": "https://github.com/brbrpatapimm/minecraft-mcp",
+    "issues": "https://github.com/brbrpatapimm/minecraft-mcp/issues"
+  },
   "license": "MIT",
+  "icon": "assets/mcmcp/icon.png",
   "environment": "client",
   "entrypoints": {
     "client": [
