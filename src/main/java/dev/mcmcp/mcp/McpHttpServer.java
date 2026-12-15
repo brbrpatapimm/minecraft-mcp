@@ -37,7 +37,7 @@ public final class McpHttpServer {
     private static final Logger LOGGER = LoggerFactory.getLogger("mcmcp");
     private static final String PROTOCOL_VERSION = "2025-03-26";
     private static final String SERVER_NAME = "minecraft-universal-mcp";
-    private static final String SERVER_VERSION = "1.3.0";
+    private static final String SERVER_VERSION = "1.3.1";
     public static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
     private static final int MAX_SESSIONS = 128;
     private static final long SESSION_TTL_MS = 3_600_000L;

@@ -4,7 +4,9 @@
   "package": "dev.mcmcp.mixin",
   "compatibilityLevel": "JAVA_21",
   "client": [
+    "BossHealthOverlayAccessor",
     "ConnectionMixin",
+    "GuiAccessor",
     "KeyMappingMixin",
     "MinecraftMixin"
   ],

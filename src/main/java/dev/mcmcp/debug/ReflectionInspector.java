@@ -115,7 +115,18 @@ public final class ReflectionInspector {
             }
 
             res.addProperty("className", target.getClass().getName());
-            res.addProperty("superClass", target.getClass().getSuperclass() != null ? target.getClass().getSuperclass().getName() : null);
+            String objReadable = symbolResolver.toReadable(target.getClass().getName());
+            if (objReadable != null && !objReadable.equals(target.getClass().getName())) {
+                res.addProperty("readableClassName", objReadable);
+            }
+            String superName = target.getClass().getSuperclass() != null ? target.getClass().getSuperclass().getName() : null;
+            res.addProperty("superClass", superName);
+            if (superName != null) {
+                String superReadable = symbolResolver.toReadable(superName);
+                if (superReadable != null && !superReadable.equals(superName)) {
+                    res.addProperty("readableSuperClass", superReadable);
+                }
+            }
             IdentityHashMap<Object, Boolean> visited = new IdentityHashMap<>();
             res.add("value", serializeObject(target, safeDepth, safeMaxItems, includeStatic, visited));
             if (includeMethods) {
@@ -152,7 +163,15 @@ public final class ReflectionInspector {
                 for (Field f : cur.getDeclaredFields()) {
                     JsonObject fo = new JsonObject();
                     fo.addProperty("name", f.getName());
+                    String readableField = symbolResolver.toReadableMember(cur.getName(), f.getName());
+                    if (readableField != null && !readableField.equals(f.getName())) {
+                        fo.addProperty("readableName", readableField);
+                    }
                     fo.addProperty("type", f.getType().getName());
+                    String readableType = symbolResolver.toReadable(f.getType().getName());
+                    if (readableType != null && !readableType.equals(f.getType().getName())) {
+                        fo.addProperty("readableType", readableType);
+                    }
                     fo.addProperty("declaringClass", cur.getName());
                     fo.addProperty("modifiers", Modifier.toString(f.getModifiers()));
                     if (includeStaticValues && Modifier.isStatic(f.getModifiers())) {
@@ -417,6 +436,10 @@ public final class ReflectionInspector {
                     sig.append(params[i].getSimpleName());
                 }
                 sig.append(')');
+                String readableMethod = symbolResolver.toReadableMember(cur.getName(), m.getName());
+                if (readableMethod != null && !readableMethod.equals(m.getName())) {
+                    sig.append(" [-> ").append(readableMethod).append(']');
+                }
                 String s = sig.toString();
                 if (!seen.contains(s)) {
                     seen.add(s);
@@ -605,6 +628,8 @@ public final class ReflectionInspector {
                 for (Method m : resolvedCls.getDeclaredMethods()) {
                     JsonObject ann = extractMixinMergedAnnotation(m.getDeclaredAnnotations(), m.getName(), "method");
                     if (ann != null) {
+                        String rm = symbolResolver.toReadableMember(dotName, m.getName());
+                        if (rm != null && !rm.equals(m.getName())) ann.addProperty("readableMemberName", rm);
                         totalMergedCount++;
                         recordAppliedMixin(appliedByMixin, ann, modByJarName);
                         if (includeMergedMembers) mergedMembers.add(ann);
@@ -613,6 +638,8 @@ public final class ReflectionInspector {
                 for (Field f : resolvedCls.getDeclaredFields()) {
                     JsonObject ann = extractMixinMergedAnnotation(f.getDeclaredAnnotations(), f.getName(), "field");
                     if (ann != null) {
+                        String rf = symbolResolver.toReadableMember(dotName, f.getName());
+                        if (rf != null && !rf.equals(f.getName())) ann.addProperty("readableMemberName", rf);
                         totalMergedCount++;
                         recordAppliedMixin(appliedByMixin, ann, modByJarName);
                         if (includeMergedMembers) mergedMembers.add(ann);

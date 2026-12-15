@@ -57,9 +57,15 @@ public final class EventWaiter {
             return JsonUtil.error("wait_for aborted: MCP Kill Switch is active.");
         }
 
+        long sinceSeq = (args != null && args.has("sinceSeq") && !args.get("sinceSeq").isJsonNull())
+                ? args.get("sinceSeq").getAsLong()
+                : ((args != null && args.has("sinceId") && !args.get("sinceId").isJsonNull())
+                ? args.get("sinceId").getAsLong()
+                : -1L);
+
         return switch (event) {
-            case "chat_match" -> waitForChat(filter, useRegex, timeoutMs, t0);
-            case "packet_seen" -> waitForPacket(filter, JsonUtil.getString(args, "direction", ""), timeoutMs, t0);
+            case "chat_match" -> waitForChat(filter, useRegex, sinceSeq, timeoutMs, t0);
+            case "packet_seen" -> waitForPacket(filter, JsonUtil.getString(args, "direction", ""), sinceSeq, timeoutMs, t0);
             case "gui_open" -> waitForGui(true, filter, timeoutMs, t0);
             case "gui_close" -> waitForGui(false, filter, timeoutMs, t0);
             case "move_done" -> waitForMoveDone(timeoutMs, t0);
@@ -68,19 +74,35 @@ public final class EventWaiter {
         };
     }
 
-    private JsonObject waitForChat(String filter, boolean useRegex, int timeoutMs, long t0) {
-        Pattern pat = (useRegex && !filter.isEmpty()) ? Pattern.compile(filter, Pattern.CASE_INSENSITIVE) : null;
+    private JsonObject waitForChat(String filter, boolean useRegex, long sinceSeq, int timeoutMs, long t0) {
+        Pattern pat;
+        try {
+            pat = (useRegex && !filter.isEmpty()) ? Pattern.compile(filter, Pattern.CASE_INSENSITIVE) : null;
+        } catch (Exception badRegex) {
+            return JsonUtil.error("Invalid regex filter: " + badRegex.getMessage());
+        }
         String filterLower = filter.toLowerCase(Locale.ROOT);
         CompletableFuture<HudContextScanner.ChatEntry> future = new CompletableFuture<>();
         Consumer<HudContextScanner.ChatEntry> listener = entry -> {
+            if (sinceSeq >= 0 && entry.seq() <= sinceSeq) return;
             boolean matches = filter.isEmpty()
                     || (pat != null ? pat.matcher(entry.text()).find() : entry.text().toLowerCase(Locale.ROOT).contains(filterLower));
             if (matches) {
                 future.complete(entry);
             }
         };
+        // Register listener BEFORE scanning buffer to eliminate race-condition window
         hudScanner.addChatListener(listener);
         try {
+            if (sinceSeq >= 0) {
+                HudContextScanner.ChatEntry buffered = hudScanner.findFirstChatSince(sinceSeq, filter, useRegex);
+                if (buffered != null) {
+                    JsonObject res = matchedResult("chat_match", t0, buffered.toJson());
+                    res.addProperty("fromBuffer", true);
+                    res.addProperty("latestChatSeq", hudScanner.getLatestChatSeq());
+                    return res;
+                }
+            }
             long deadline = t0 + timeoutMs;
             while (System.currentTimeMillis() < deadline) {
                 if (safetyGuard.isKillSwitchActive()) {
@@ -89,14 +111,21 @@ public final class EventWaiter {
                 long rem = Math.min(100L, Math.max(1L, deadline - System.currentTimeMillis()));
                 try {
                     HudContextScanner.ChatEntry matched = future.get(rem, TimeUnit.MILLISECONDS);
-                    return matchedResult("chat_match", t0, matched.toJson());
+                    JsonObject res = matchedResult("chat_match", t0, matched.toJson());
+                    res.addProperty("fromBuffer", false);
+                    res.addProperty("latestChatSeq", hudScanner.getLatestChatSeq());
+                    return res;
                 } catch (TimeoutException ignored) {
                 }
             }
-            return timeoutResult("chat_match", timeoutMs, t0);
+            JsonObject to = timeoutResult("chat_match", timeoutMs, t0);
+            to.addProperty("latestChatSeq", hudScanner.getLatestChatSeq());
+            return to;
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
-            return timeoutResult("chat_match", timeoutMs, t0);
+            JsonObject to = timeoutResult("chat_match", timeoutMs, t0);
+            to.addProperty("latestChatSeq", hudScanner.getLatestChatSeq());
+            return to;
         } catch (Throwable t) {
             return JsonUtil.error("wait_for(chat_match) failed: " + t.getMessage());
         } finally {
@@ -104,12 +133,13 @@ public final class EventWaiter {
         }
     }
 
-    private JsonObject waitForPacket(String filter, String direction, int timeoutMs, long t0) {
+    private JsonObject waitForPacket(String filter, String direction, long sinceId, int timeoutMs, long t0) {
         String filterLower = filter.toLowerCase(Locale.ROOT);
         String dirUpper = direction == null ? "" : direction.trim().toUpperCase(Locale.ROOT);
         CompletableFuture<PacketInspector.PacketRecord> future = new CompletableFuture<>();
         PacketInspector.PacketListener listener = rec -> {
-            if (!dirUpper.isEmpty() && !rec.direction().equalsIgnoreCase(dirUpper)) return;
+            if (sinceId >= 0 && rec.id() <= sinceId) return;
+            if (!dirUpper.isEmpty() && !"ALL".equals(dirUpper) && !rec.direction().equalsIgnoreCase(dirUpper)) return;
             if (!filterLower.isEmpty()
                     && !rec.packetId().toLowerCase(Locale.ROOT).contains(filterLower)
                     && !rec.className().toLowerCase(Locale.ROOT).contains(filterLower)) {
@@ -117,8 +147,18 @@ public final class EventWaiter {
             }
             future.complete(rec);
         };
+        // Register listener BEFORE scanning buffer to eliminate race-condition window
         packetInspector.addListener(listener);
         try {
+            if (sinceId >= 0) {
+                PacketInspector.PacketRecord buffered = packetInspector.findFirstSince(sinceId, dirUpper, filterLower);
+                if (buffered != null) {
+                    JsonObject res = matchedResult("packet_seen", t0, buffered.toJson(false));
+                    res.addProperty("fromBuffer", true);
+                    res.addProperty("latestPacketId", packetInspector.getLatestId());
+                    return res;
+                }
+            }
             long deadline = t0 + timeoutMs;
             while (System.currentTimeMillis() < deadline) {
                 if (safetyGuard.isKillSwitchActive()) {
@@ -127,14 +167,21 @@ public final class EventWaiter {
                 long rem = Math.min(100L, Math.max(1L, deadline - System.currentTimeMillis()));
                 try {
                     PacketInspector.PacketRecord matched = future.get(rem, TimeUnit.MILLISECONDS);
-                    return matchedResult("packet_seen", t0, matched.toJson(false));
+                    JsonObject res = matchedResult("packet_seen", t0, matched.toJson(false));
+                    res.addProperty("fromBuffer", false);
+                    res.addProperty("latestPacketId", packetInspector.getLatestId());
+                    return res;
                 } catch (TimeoutException ignored) {
                 }
             }
-            return timeoutResult("packet_seen", timeoutMs, t0);
+            JsonObject to = timeoutResult("packet_seen", timeoutMs, t0);
+            to.addProperty("latestPacketId", packetInspector.getLatestId());
+            return to;
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
-            return timeoutResult("packet_seen", timeoutMs, t0);
+            JsonObject to = timeoutResult("packet_seen", timeoutMs, t0);
+            to.addProperty("latestPacketId", packetInspector.getLatestId());
+            return to;
         } catch (Throwable t) {
             return JsonUtil.error("wait_for(packet_seen) failed: " + t.getMessage());
         } finally {

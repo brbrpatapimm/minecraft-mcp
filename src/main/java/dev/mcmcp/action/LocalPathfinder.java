@@ -24,6 +24,16 @@ public final class LocalPathfinder {
     public interface GridAccess {
         boolean isSolid(int x, int y, int z);
         boolean isHazard(int x, int y, int z);
+
+        /** True for blocks taller than 1.0 (e.g., fences, walls, closed fence gates) that cannot be stepped/jumped over. */
+        default boolean isTallBarrier(int x, int y, int z) {
+            return false;
+        }
+
+        /** True for passable water/shallow liquid where movement is slower but non-lethal. */
+        default boolean isLiquid(int x, int y, int z) {
+            return false;
+        }
     }
 
     public record NodePos(int x, int y, int z) {}
@@ -35,7 +45,8 @@ public final class LocalPathfinder {
     public static boolean isStandable(GridAccess grid, int x, int y, int z) {
         if (!grid.isSolid(x, y - 1, z)) return false;
         if (grid.isHazard(x, y - 1, z)) return false;
-        if (grid.isSolid(x, y, z) || grid.isHazard(x, y, z)) return false;
+        if (grid.isTallBarrier(x, y - 1, z)) return false;
+        if (grid.isSolid(x, y, z) || grid.isHazard(x, y, z) || grid.isTallBarrier(x, y, z)) return false;
         if (grid.isSolid(x, y + 1, z) || grid.isHazard(x, y + 1, z)) return false;
         return true;
     }
@@ -58,7 +69,11 @@ public final class LocalPathfinder {
         gScore.put(start, 0.0);
         open.add(new OpenNode(start, heuristic(start, goal)));
 
-        int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        // 8-directional movement: 4 cardinal + 4 diagonal (diagonal enforces strict corner clearance)
+        int[][] dirs = {
+                {1, 0}, {-1, 0}, {0, 1}, {0, -1},
+                {1, 1}, {1, -1}, {-1, 1}, {-1, -1}
+        };
         int expanded = 0;
         NodePos bestClosest = start;
         double bestDistSq = distSq(start, goal);
@@ -79,24 +94,50 @@ public final class LocalPathfinder {
 
             double curG = gScore.getOrDefault(cur, Double.POSITIVE_INFINITY);
             for (int[] d : dirs) {
-                int nx = cur.x() + d[0];
-                int nz = cur.z() + d[1];
+                int dx = d[0];
+                int dz = d[1];
+                boolean diagonal = (dx != 0 && dz != 0);
+                int nx = cur.x() + dx;
+                int nz = cur.z() + dz;
                 if (Math.abs(nx - start.x()) > rad || Math.abs(nz - start.z()) > rad) continue;
 
                 // Try same level, step-up +1, drop-down -1 or -2
                 for (int dy : new int[]{0, 1, -1, -2}) {
                     int ny = cur.y() + dy;
                     if (!isStandable(grid, nx, ny, nz)) continue;
-                    // For step-up, ensure headroom above current position
-                    if (dy == 1 && grid.isSolid(cur.x(), cur.y() + 2, cur.z())) continue;
+
+                    // Prevent corner-cutting on diagonals (both adjacent shoulder columns must be clear)
+                    if (diagonal) {
+                        int checkY = Math.max(cur.y(), ny);
+                        if (!isPassableBody(grid, cur.x() + dx, checkY, cur.z())
+                                || !isPassableBody(grid, cur.x(), checkY, cur.z() + dz)) {
+                            continue;
+                        }
+                    }
+                    // For step-up, ensure headroom above current position and no tall fence/wall blocking jump
+                    if (dy == 1) {
+                        if (grid.isSolid(cur.x(), cur.y() + 2, cur.z())) continue;
+                        if (grid.isTallBarrier(nx, cur.y(), nz)) continue;
+                    }
                     // For drop-down, ensure landing column above target isn't blocked
-                    if (dy < 0 && grid.isSolid(nx, cur.y() + 1, nz)) continue;
+                    if (dy < 0) {
+                        boolean blockedDrop = false;
+                        for (int hy = ny + 1; hy <= cur.y() + 1; hy++) {
+                            if (grid.isSolid(nx, hy, nz) || grid.isHazard(nx, hy, nz)) {
+                                blockedDrop = true;
+                                break;
+                            }
+                        }
+                        if (blockedDrop) continue;
+                    }
 
                     NodePos next = new NodePos(nx, ny, nz);
                     if (closed.contains(next)) break;
 
-                    double stepCost = 1.0 + (dy == 1 ? 0.35 : (dy < 0 ? 0.2 * Math.abs(dy) : 0.0));
-                    double tentativeG = curG + stepCost;
+                    double baseCost = diagonal ? 1.4142 : 1.0;
+                    double verticalCost = (dy == 1 ? 0.35 : (dy < 0 ? 0.2 * Math.abs(dy) : 0.0));
+                    double liquidPenalty = grid.isLiquid(nx, ny, nz) ? 0.8 : 0.0;
+                    double tentativeG = curG + baseCost + verticalCost + liquidPenalty;
                     if (tentativeG < gScore.getOrDefault(next, Double.POSITIVE_INFINITY)) {
                         cameFrom.put(next, cur);
                         gScore.put(next, tentativeG);
@@ -199,8 +240,18 @@ public final class LocalPathfinder {
         return out;
     }
 
+    private static boolean isPassableBody(GridAccess grid, int x, int y, int z) {
+        return !grid.isSolid(x, y, z) && !grid.isHazard(x, y, z) && !grid.isTallBarrier(x, y, z)
+                && !grid.isSolid(x, y + 1, z) && !grid.isHazard(x, y + 1, z);
+    }
+
     private static double heuristic(NodePos a, NodePos b) {
-        return Math.abs(a.x() - b.x()) + Math.abs(a.z() - b.z()) + Math.abs(a.y() - b.y()) * 1.25;
+        // Octile distance for admissible 8-directional A* + vertical penalty
+        int dx = Math.abs(a.x() - b.x());
+        int dz = Math.abs(a.z() - b.z());
+        int minD = Math.min(dx, dz);
+        int maxD = Math.max(dx, dz);
+        return (maxD - minD) + 1.4142 * minD + Math.abs(a.y() - b.y()) * 1.25;
     }
 
     private static double distSq(NodePos a, NodePos b) {

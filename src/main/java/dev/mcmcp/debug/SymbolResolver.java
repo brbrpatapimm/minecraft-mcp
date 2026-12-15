@@ -76,6 +76,7 @@ public final class SymbolResolver {
     private final Map<String, String> extraIntermediaryToNamed = new ConcurrentHashMap<>();
     private final Map<String, String> extraNamedToIntermediary = new ConcurrentHashMap<>();
     private final Map<String, String> extraMembersToNamed = new ConcurrentHashMap<>();
+    private final Map<String, String> extraQualifiedMembersToNamed = new ConcurrentHashMap<>();
     private volatile boolean externalLoaded = false;
     private volatile String externalSource = "built-in-core";
     private final Path customMappingPath;
@@ -102,6 +103,23 @@ public final class SymbolResolver {
         String extra = extraIntermediaryToNamed.get(normalized);
         if (extra != null) return extra;
         return extraMembersToNamed.get(normalized);
+    }
+
+    /**
+     * Resolves an Intermediary field or method name using owner class scope first, then global member fallback.
+     */
+    public String toReadableMember(String ownerClass, String memberName) {
+        if (memberName == null || memberName.isBlank()) return null;
+        if (!memberName.startsWith("field_") && !memberName.startsWith("method_") && !memberName.startsWith("comp_")) {
+            return null;
+        }
+        ensureExternalLoaded();
+        if (ownerClass != null && !ownerClass.isBlank()) {
+            String ownerNorm = ownerClass.trim().replace('/', '.');
+            String q = extraQualifiedMembersToNamed.get(ownerNorm + "#" + memberName);
+            if (q != null) return q;
+        }
+        return extraMembersToNamed.get(memberName);
     }
 
     /**
@@ -155,6 +173,17 @@ public final class SymbolResolver {
         if (customMappingPath != null && Files.isRegularFile(customMappingPath)) {
             return customMappingPath;
         }
+        // Check FabricLoader config directory first (works regardless of launcher working dir)
+        try {
+            Path fabricConfig = net.fabricmc.loader.api.FabricLoader.getInstance().getConfigDir();
+            if (fabricConfig != null) {
+                Path gz = fabricConfig.resolve("mcmcp_mappings.tiny.gz");
+                if (Files.isRegularFile(gz)) return gz;
+                Path plain = fabricConfig.resolve("mcmcp_mappings.tiny");
+                if (Files.isRegularFile(plain)) return plain;
+            }
+        } catch (Throwable ignored) {
+        }
         try {
             Path configDir = Path.of("config");
             Path gz = configDir.resolve("mcmcp_mappings.tiny.gz");
@@ -186,6 +215,7 @@ public final class SymbolResolver {
             }
             if (interIdx < 0 || namedIdx < 0) return;
 
+            String currentOwnerInter = null;
             String line;
             while ((line = br.readLine()) != null) {
                 if (line.startsWith("c\t")) {
@@ -193,10 +223,13 @@ public final class SymbolResolver {
                     if (p.length > 1 + Math.max(interIdx, namedIdx)) {
                         String inter = p[1 + interIdx].replace('/', '.');
                         String named = p[1 + namedIdx].replace('/', '.');
+                        currentOwnerInter = inter;
                         if (!inter.isEmpty() && !named.isEmpty()) {
                             extraIntermediaryToNamed.putIfAbsent(inter, named);
                             extraNamedToIntermediary.putIfAbsent(named, inter);
                         }
+                    } else {
+                        currentOwnerInter = null;
                     }
                 } else if (line.startsWith("\tf\t") || line.startsWith("\tm\t")) {
                     String[] p = line.split("\t");
@@ -206,6 +239,9 @@ public final class SymbolResolver {
                         String named = p[3 + namedIdx];
                         if (!inter.isEmpty() && !named.isEmpty() && !inter.equals(named)) {
                             extraMembersToNamed.putIfAbsent(inter, named);
+                            if (currentOwnerInter != null && !currentOwnerInter.isEmpty()) {
+                                extraQualifiedMembersToNamed.putIfAbsent(currentOwnerInter + "#" + inter, named);
+                            }
                         }
                     }
                 }

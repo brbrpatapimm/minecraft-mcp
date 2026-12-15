@@ -80,6 +80,34 @@ public final class PacketInspector {
         listeners.remove(listener);
     }
 
+    public long getLatestId() {
+        return Math.max(0L, nextId.get() - 1L);
+    }
+
+    /**
+     * Finds the earliest buffered packet strictly newer than sinceId matching direction and filter.
+     * Used by EventWaiter to avoid race conditions when a packet arrives between two tool turns.
+     */
+    public PacketRecord findFirstSince(long sinceId, String dirUpper, String filterLower) {
+        if (sinceId < 0) return null;
+        synchronized (buffer) {
+            for (PacketRecord rec : buffer) {
+                if (rec.id() <= sinceId) continue;
+                if (dirUpper != null && !dirUpper.isEmpty() && !"ALL".equals(dirUpper)
+                        && !rec.direction().equalsIgnoreCase(dirUpper)) {
+                    continue;
+                }
+                if (filterLower != null && !filterLower.isEmpty()
+                        && !rec.packetId().toLowerCase(Locale.ROOT).contains(filterLower)
+                        && !rec.className().toLowerCase(Locale.ROOT).contains(filterLower)) {
+                    continue;
+                }
+                return rec;
+            }
+        }
+        return null;
+    }
+
     public void setCaptureEnabled(boolean enabled) {
         captureEnabled.set(enabled);
     }

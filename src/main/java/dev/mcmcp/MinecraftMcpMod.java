@@ -90,6 +90,7 @@ public final class MinecraftMcpMod implements ClientModInitializer {
         this.reflection = new ReflectionInspector(config, dispatcher, symbolResolver);
         this.overlay = new VisualOverlayRenderer(config, safetyGuard, () -> activeScripts.get() + (scriptEngine != null ? scriptEngine.getPersistentScriptCount() : 0));
         this.actionSimulator = new ActionSimulator(config, dispatcher, safetyGuard);
+        this.actionSimulator.setHudScanner(hudScanner);
         this.eventWaiter = new EventWaiter(dispatcher, safetyGuard, hudScanner, packetInspector, actionSimulator);
         this.scriptEngine = new ScriptEngineService(
                 config,

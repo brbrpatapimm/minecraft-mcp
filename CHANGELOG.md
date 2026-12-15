@@ -2,6 +2,17 @@
 
 All notable changes to **Minecraft Universal MCP (Fabric 1.21.11)** are documented in this file.
 
+## [1.3.1] - 2026-12-15
+
+### Hardening, Mixin Accessors, Race-Free Wait & Full 1.21.11 Symbolizer
+- **Compile-Time Verified HUD Mixin `@Accessor`s**: Replaced fragile reflection in `HudContextScanner` with Loom-remapped `GuiAccessor` (`title`, `subtitle`, `titleTime`, `overlayMessageString`, `overlayMessageTime`) and `BossHealthOverlayAccessor` (`events`) so titles, actionbar, and bossbars work reliably on Minecraft 1.21.11 with zero modpack collisions.
+- **Race-Free `wait_for(sinceSeq)` / `sinceId`**: `EventWaiter` now registers its listener before scanning `HudContextScanner` / `PacketInspector` ring buffers (including `sinceSeq=0`), eliminating missed replies between `send_chat` and `wait_for`, and returns `fromBuffer` plus `latestChatSeq` / `latestPacketId`.
+- **Action Receipts Across `interact_gui` & `send_chat`**: Both tools now attach `receipt` metadata (`beforeScreen`, `afterScreen`, `screenChanged`, `beforeContainerId`, `afterContainerId`, `containerChanged`, `carried`, and `chatSeqBefore` for direct handoff to `wait_for`).
+- **Schema ↔ Handler Parity Fix**: Fixed action name mismatches so `interact_world` accepts `select_slot`, `attack_entity`, `break_block`, `use_entity` and `interact_gui` accepts `click_pos`, `press_key` alongside legacy aliases.
+- **Terrain-Aware 8-Direction A\* (`LocalPathfinder` + `WorldScanner`)**: Upgraded to 8-direction octile A* with strict diagonal corner-clearance, `VoxelShape` height awareness (passable carpets/pressure plates `<= 0.15`, unjumpable fences/walls `> 1.05`), and liquid movement penalty.
+- **Full 1.21.11 Symbolizer + Exporter (`scripts/export_mappings.py`)**: `SymbolResolver` now resolves `FabricLoader.getConfigDir()/mcmcp_mappings.tiny.gz` with class-qualified member lookup (`toReadableMember`), annotating fields, methods, objects, and `@MixinMerged` members across `ReflectionInspector`, and exposing stats in `get_status`.
+- **Expanded JUnit Suite (13/13 Tests)**: Added tests for race-free `wait_for(sinceSeq)`, 8-dir diagonal A* + fence barrier avoidance, and qualified Tiny v2 member resolution.
+
 ## [1.3.0] - 2026-12-15
 
 ### Multiplayer Agentic Autonomy, Zero-Polling, Delta State & Skill Mapping

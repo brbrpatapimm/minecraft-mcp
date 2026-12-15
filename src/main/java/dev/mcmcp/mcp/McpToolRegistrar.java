@@ -247,6 +247,7 @@ public final class McpToolRegistrar {
                     flags.addProperty("showHudStatus", config.showHudStatus);
                     flags.addProperty("requireAuth", config.requireAuth);
                     res.add("config", flags);
+                    res.add("symbolResolver", symbolResolver.getStats());
 
                     res.add("actionState", actionSimulator.getActiveState());
                     return res;
@@ -694,13 +695,14 @@ public final class McpToolRegistrar {
 
         server.registerTool(new McpTool(
                 "wait_for",
-                "Event-driven wait (zero LLM polling): blocks on virtual thread until gui_open, gui_close, chat_match, packet_seen, move_done, or world_change occurs (or timeout/kill-switch).",
+                "Event-driven wait (zero LLM polling): blocks on virtual thread until gui_open, gui_close, chat_match, packet_seen, move_done, or world_change occurs. Pass sinceSeq (from send_chat/get_hud_context) or sinceId (for packets) to check buffered messages first with zero race conditions.",
                 JsonUtil.schema(
                         mapOf(
                                 entry("event", JsonUtil.enumProp("Event to wait for", "gui_open", "gui_close", "chat_match", "packet_seen", "move_done", "world_change")),
                                 entry("filter", JsonUtil.prop("string", "Optional substring/regex filter (GUI title/class, chat text, or packet ID)")),
                                 entry("regex", JsonUtil.prop("boolean", "Treat filter as regex for chat_match (default: false)")),
                                 entry("direction", JsonUtil.enumProp("Optional packet direction for packet_seen", "S2C", "C2S")),
+                                entry("sinceSeq", JsonUtil.prop("integer", "Race-free cursor for chat_match (pass receipt.chatSeqBefore or latestChatSeq) or packet_seen (packet ID)")),
                                 entry("timeoutMs", JsonUtil.prop("integer", "Timeout in ms (100-15000, default: 5000)"))
                         ),
                         "event"
@@ -874,13 +876,14 @@ public final class McpToolRegistrar {
                 "Agent Quickstart Guide",
                 "Concise workflow cheat sheet: fast-start tools, batching, reflection aliases, JS globals, and safety rules.",
                 "text/markdown",
-                () -> "# Minecraft Universal MCP v1.2 — Agent Quickstart\n\n" +
-                        "1. **Start with `get_snapshot`**: 1 call gives world, player, crosshair, open GUI, nearby entities, recent errors, and MCP flags (~400 tokens).\n" +
+                () -> "# Minecraft Universal MCP v1.3.1 — Agent Quickstart\n\n" +
+                        "1. **Start with `get_snapshot`**: 1 call gives world, player, crosshair, open GUI, nearby entities, HUD summary, and recent errors. Pass `sinceSeq` on subsequent calls for token-saving delta diffs.\n" +
                         "2. **Batch with `batch_call`**: Combine up to 15 read/debug/action calls in 1 round-trip.\n" +
-                        "3. **Compact Defaults**: `get_world_info` omits `onlinePlayers` unless `includePlayers=true`; `get_player_state` omits raw item components unless `includeRawComponents=true`.\n" +
-                        "4. **Reflection Aliases**: `inspect_class` & `inspect_mixins` resolve `Minecraft`, `Gui`, `GameRenderer`, `LevelRenderer`, `ClientLevel`, `LocalPlayer`, `Connection`, `Screen`, `Entity`, `Player`, plus Mojang/Yarn/Intermediary FQCNs.\n" +
-                        "5. **Live JS Scripting**: `run_script` globals: `mc, player, level, screen, world, gui, packets, events, logs, profiler, overlay, reflect, console`. `manage_scripts` callbacks receive enriched `ctx = {scriptId, trigger, tick, runCount, timestampMs, ...}`.\n" +
-                        "6. **Safety**: `readOnlyHint: true` tools never mutate game state. Press `F9` or call `safety_control(action='stop')` for emergency halt.\n"
+                        "3. **Zero-Polling Multiplayer Flow**: Call `get_hud_context` for chat/scoreboard/bossbars/titles, read `receipt.chatSeqBefore` on `send_chat`/`interact_gui`, and pass it as `sinceSeq` to `wait_for` (`chat_match`, `gui_open`, `packet_seen`, `move_done`, `world_change`).\n" +
+                        "4. **Spatial & 8-Dir A***: Call `local_map` for a compact 2D ASCII walkability grid and `move_to(pathfind=true)` for fence/hazard-aware 8-direction A* navigation.\n" +
+                        "5. **Reflection & Full Symbolizer**: `inspect_class` & `inspect_mixins` accept short aliases (`Minecraft`, `Gui`, `LevelRenderer`, etc.) and resolve Intermediary classes/fields/methods automatically when `config/mcmcp_mappings.tiny.gz` is present.\n" +
+                        "6. **2-Tier Skill Mapping**: Read `minecraft://skills` or `minecraft://skills/<name>` on-demand for task playbooks.\n" +
+                        "7. **Safety**: `readOnlyHint: true` tools never mutate game state. Press `F9` or call `safety_control(action='stop')` for emergency halt.\n"
         ));
 
         server.registerPrompt(new McpHttpServer.McpPrompt(

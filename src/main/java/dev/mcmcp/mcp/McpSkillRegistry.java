@@ -95,11 +95,12 @@ public final class McpSkillRegistry {
                 """
                 # Skill: Multiplayer HUD, Chat & Server GUI
                 1. **Prefer Text over Screenshots**: Call `get_hud_context` (chat, scoreboard, bossbars, actionbar/titles) instead of `capture_screenshot` to save tokens.
-                2. **Zero-Polling Menu Flow**:
-                   - Trigger command/NPC (`send_chat` or `interact_world(action="use_entity", entityId=...)`).
-                   - Immediately call `wait_for(event="gui_open", timeoutMs=4000)` instead of polling `get_snapshot`.
-                   - Call `inspect_gui(includeItems=true)` -> `interact_gui(action="click_slot", slotIndex=...)`.
-                   - Read the returned `receipt` (`before -> after`) to verify the menu changed in 1 step.
+                2. **Zero-Polling Menu & Chat Flow**:
+                   - Trigger command/NPC (`send_chat` or `interact_world(action="interact_entity", entityId=...)`).
+                   - For chat replies, pass `receipt.chatSeqBefore` as `sinceSeq` to `wait_for(event="chat_match", sinceSeq=..., timeoutMs=4000)` (zero race condition).
+                   - For server menus, call `wait_for(event="gui_open", timeoutMs=4000)` instead of polling `get_snapshot`.
+                   - Call `inspect_gui(includeEmptySlots=false)` -> `interact_gui(action="click_slot", slotIndex=...)`.
+                   - Read the returned `receipt` (`beforeScreen -> afterScreen`, `containerChanged`) to verify the click in 1 step.
                 3. **Delta Updates**: On subsequent checks, pass `sinceSeq` to `get_snapshot` to fetch only changes.
                 """
         ));

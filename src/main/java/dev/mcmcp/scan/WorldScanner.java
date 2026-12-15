@@ -126,7 +126,30 @@ public final class WorldScanner {
                 BlockPos bp = new BlockPos(x, y, z);
                 BlockState bs = level.getBlockState(bp);
                 if (bs.isAir()) return false;
-                return !bs.getCollisionShape(level, bp).isEmpty();
+                var shape = bs.getCollisionShape(level, bp);
+                if (shape.isEmpty()) return false;
+                // Treat carpets, thin snow layers, pressure plates (<= 0.15 height) as passable rather than solid walls
+                return shape.max(net.minecraft.core.Direction.Axis.Y) > 0.15;
+            }
+
+            @Override
+            public boolean isTallBarrier(int x, int y, int z) {
+                BlockPos bp = new BlockPos(x, y, z);
+                BlockState bs = level.getBlockState(bp);
+                if (bs.isAir()) return false;
+                var shape = bs.getCollisionShape(level, bp);
+                if (shape.isEmpty()) return false;
+                // Fences, stone walls, closed fence gates have collision height 1.5 (> 1.05) and cannot be jumped over
+                return shape.max(net.minecraft.core.Direction.Axis.Y) > 1.05;
+            }
+
+            @Override
+            public boolean isLiquid(int x, int y, int z) {
+                BlockPos bp = new BlockPos(x, y, z);
+                BlockState bs = level.getBlockState(bp);
+                return !bs.getFluidState().isEmpty()
+                        && !bs.getFluidState().is(Fluids.LAVA)
+                        && !bs.getFluidState().is(Fluids.FLOWING_LAVA);
             }
 
             @Override

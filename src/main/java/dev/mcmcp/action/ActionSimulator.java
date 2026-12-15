@@ -62,8 +62,13 @@ public final class ActionSimulator {
     private final McpConfig config;
     private final MainThreadDispatcher dispatcher;
     private final SafetyGuard safetyGuard;
+    private volatile HudContextScanner hudScanner = null;
     private volatile MoveGoal activeMoveGoal = null;
     private volatile String lastMoveStatus = "idle";
+
+    public void setHudScanner(HudContextScanner hudScanner) {
+        this.hudScanner = hudScanner;
+    }
 
     public static float stepAngleToward(float currentDeg, float targetDeg, float maxStepDeg) {
         float delta = Mth.wrapDegrees(targetDeg - currentDeg);
@@ -384,7 +389,7 @@ public final class ActionSimulator {
             JsonObject res = new JsonObject();
             String act = action == null ? "" : action.toLowerCase(Locale.ROOT);
             switch (act) {
-                case "select_hotbar" -> {
+                case "select_hotbar", "select_slot" -> {
                     if (hotbarSlot == null || hotbarSlot < 0 || hotbarSlot > 8) {
                         throw new IllegalArgumentException("hotbarSlot must be 0..8");
                     }
@@ -393,7 +398,7 @@ public final class ActionSimulator {
                     res.addProperty("selectedSlot", hotbarSlot);
                     res.addProperty("selectedItem", player.getInventory().getSelectedItem().getDisplayName().getString());
                 }
-                case "attack" -> {
+                case "attack", "attack_entity" -> {
                     if (entityId != null) {
                         Entity target = level.getEntity(entityId);
                         if (target == null) throw new IllegalArgumentException("Entity not found: " + entityId);
@@ -420,9 +425,9 @@ public final class ActionSimulator {
                     res.addProperty("ok", true);
                     res.addProperty("result", String.valueOf(ir));
                 }
-                case "break_block_start" -> {
+                case "break_block_start", "break_block" -> {
                     if (x == null || y == null || z == null) {
-                        throw new IllegalArgumentException("x, y, z are required for break_block_start.");
+                        throw new IllegalArgumentException("x, y, z are required for break_block.");
                     }
                     BlockPos pos = new BlockPos(x, y, z);
                     Direction dir = parseDirection(face);
@@ -435,7 +440,7 @@ public final class ActionSimulator {
                     gameMode.stopDestroyBlock();
                     res.addProperty("ok", true);
                 }
-                case "interact_entity" -> {
+                case "interact_entity", "use_entity" -> {
                     if (entityId == null) {
                         throw new IllegalArgumentException("entityId is required for interact_entity.");
                     }
@@ -480,6 +485,10 @@ public final class ActionSimulator {
         return dispatcher.call(() -> {
             Minecraft mc = Minecraft.getInstance();
             Screen screen = mc.screen;
+            String beforeScreen = screen != null ? screen.getClass().getSimpleName() : "none";
+            String beforeTitle = screen != null && screen.getTitle() != null ? HudContextScanner.sanitizeText(screen.getTitle().getString()) : "";
+            int beforeContainerId = (mc.player != null && mc.player.containerMenu != null) ? mc.player.containerMenu.containerId : -1;
+            long chatSeqBefore = hudScanner != null ? hudScanner.getLatestChatSeq() : 0L;
             JsonObject res = new JsonObject();
             String act = action == null ? "" : action.toLowerCase(Locale.ROOT);
 
@@ -492,7 +501,7 @@ public final class ActionSimulator {
                     res.addProperty("ok", true);
                     res.addProperty("closed", screen != null ? screen.getClass().getName() : "none");
                 }
-                case "click" -> {
+                case "click", "click_pos" -> {
                     if (screen == null) throw new IllegalStateException("No GUI screen is currently open.");
                     if (x == null || y == null) throw new IllegalArgumentException("x and y are required for gui click.");
                     int btn = button != null ? button : 0;
@@ -517,7 +526,7 @@ public final class ActionSimulator {
                     res.addProperty("slotIndex", slotIndex);
                     res.addProperty("clickType", ct.name());
                 }
-                case "key_press" -> {
+                case "key_press", "press_key" -> {
                     if (screen == null) throw new IllegalStateException("No GUI screen is currently open.");
                     if (keyCode == null) throw new IllegalArgumentException("keyCode (GLFW key code, e.g. 256=ESC, 257=ENTER) is required.");
                     int mods = modifiers != null ? modifiers : 0;
@@ -546,6 +555,28 @@ public final class ActionSimulator {
                 }
                 default -> throw new IllegalArgumentException("Unknown GUI action '" + action + "'. Use: click, click_slot, key_press, type_text, close");
             }
+            Screen afterScreenObj = mc.screen;
+            String afterScreen = afterScreenObj != null ? afterScreenObj.getClass().getSimpleName() : "none";
+            String afterTitle = afterScreenObj != null && afterScreenObj.getTitle() != null
+                    ? HudContextScanner.sanitizeText(afterScreenObj.getTitle().getString())
+                    : "";
+            int afterContainerId = (mc.player != null && mc.player.containerMenu != null) ? mc.player.containerMenu.containerId : -1;
+            JsonObject receipt = new JsonObject();
+            receipt.addProperty("beforeScreen", beforeScreen);
+            receipt.addProperty("afterScreen", afterScreen);
+            receipt.addProperty("screenChanged", !beforeScreen.equals(afterScreen) || !beforeTitle.equals(afterTitle));
+            if (!beforeTitle.isEmpty()) receipt.addProperty("beforeTitle", beforeTitle);
+            if (!afterTitle.isEmpty()) receipt.addProperty("afterTitle", afterTitle);
+            receipt.addProperty("beforeContainerId", beforeContainerId);
+            receipt.addProperty("afterContainerId", afterContainerId);
+            receipt.addProperty("containerChanged", beforeContainerId != afterContainerId);
+            if (mc.player != null && mc.player.containerMenu != null && !mc.player.containerMenu.getCarried().isEmpty()) {
+                receipt.add("carried", WorldScanner.serializeItemStack(mc.player.containerMenu.getCarried()));
+            }
+            if (chatSeqBefore > 0) {
+                receipt.addProperty("chatSeqBefore", chatSeqBefore);
+            }
+            res.add("receipt", receipt);
             return res;
         });
     }
@@ -561,6 +592,9 @@ public final class ActionSimulator {
             if (player.connection == null) {
                 throw new IllegalStateException("Not connected to a server/world.");
             }
+            long chatSeqBefore = hudScanner != null ? hudScanner.getLatestChatSeq() : 0L;
+            String beforeScreen = mc.screen != null ? mc.screen.getClass().getSimpleName() : "none";
+            String dimension = mc.level != null ? mc.level.dimension().identifier().toString() : "none";
             String trimmed = message.trim();
             boolean isCommand = trimmed.startsWith("/");
             if (isCommand) {
@@ -572,6 +606,12 @@ public final class ActionSimulator {
             res.addProperty("ok", true);
             res.addProperty("type", isCommand ? "command" : "chat");
             res.addProperty("sent", trimmed);
+            JsonObject receipt = new JsonObject();
+            receipt.addProperty("chatSeqBefore", chatSeqBefore);
+            receipt.addProperty("beforeScreen", beforeScreen);
+            receipt.addProperty("dimension", dimension);
+            receipt.addProperty("hint", "Pass chatSeqBefore as sinceSeq to wait_for(event='chat_match') to guarantee zero missed responses.");
+            res.add("receipt", receipt);
             return res;
         });
     }

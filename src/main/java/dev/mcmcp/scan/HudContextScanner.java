@@ -4,6 +4,8 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.MainThreadDispatcher;
+import dev.mcmcp.mixin.BossHealthOverlayAccessor;
+import dev.mcmcp.mixin.GuiAccessor;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Gui;
@@ -122,6 +124,28 @@ public final class HudContextScanner {
 
     public long getLatestChatSeq() {
         return chatSeq.get();
+    }
+
+    /**
+     * Finds the earliest buffered chat entry strictly newer than sinceSeq matching filter.
+     * Eliminates race conditions between send_chat and wait_for(chat_match).
+     */
+    public ChatEntry findFirstChatSince(long sinceSeq, String filter, boolean useRegex) {
+        if (sinceSeq < 0) return null;
+        String cleanFilter = filter == null ? "" : filter.trim();
+        Pattern pat = (useRegex && !cleanFilter.isEmpty()) ? Pattern.compile(cleanFilter, Pattern.CASE_INSENSITIVE) : null;
+        String filterLower = cleanFilter.toLowerCase(Locale.ROOT);
+        synchronized (chatBuffer) {
+            for (ChatEntry e : chatBuffer) {
+                if (e.seq() <= sinceSeq) continue;
+                boolean matches = cleanFilter.isEmpty()
+                        || (pat != null ? pat.matcher(e.text()).find() : e.text().toLowerCase(Locale.ROOT).contains(filterLower));
+                if (matches) {
+                    return e;
+                }
+            }
+        }
+        return null;
     }
 
     public JsonArray getRecentChat(int limit, long sinceSeq, String containsFilter) {
@@ -246,8 +270,13 @@ public final class HudContextScanner {
         try {
             BossHealthOverlay bossOverlay = gui.getBossOverlay();
             if (bossOverlay == null) return arr;
-            Map<UUID, LerpingBossEvent> events = findBossEventsMap(bossOverlay);
-            if (events == null) return arr;
+            Map<UUID, LerpingBossEvent> events = null;
+            if (bossOverlay instanceof BossHealthOverlayAccessor acc) {
+                events = acc.mcmcp$getEvents();
+            } else {
+                events = findBossEventsMap(bossOverlay);
+            }
+            if (events == null || events.isEmpty()) return arr;
             int count = 0;
             for (LerpingBossEvent ev : events.values()) {
                 if (count >= 8) break;
@@ -265,13 +294,24 @@ public final class HudContextScanner {
 
     @SuppressWarnings("unchecked")
     private static Map<UUID, LerpingBossEvent> findBossEventsMap(BossHealthOverlay overlay) {
-        for (Field f : overlay.getClass().getDeclaredFields()) {
+        // Prefer exact Mojang/Intermediary 1.21.11 field names before generic fallback
+        for (String fieldName : new String[]{"events", "field_2060"}) {
+            try {
+                Field f = BossHealthOverlay.class.getDeclaredField(fieldName);
+                f.setAccessible(true);
+                Object val = f.get(overlay);
+                if (val instanceof Map<?, ?> m) {
+                    return (Map<UUID, LerpingBossEvent>) m;
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+        for (Field f : BossHealthOverlay.class.getDeclaredFields()) {
             if (Map.class.isAssignableFrom(f.getType())) {
                 try {
                     f.setAccessible(true);
                     Object val = f.get(overlay);
-                    if (val instanceof Map<?, ?> m) {
-                        if (m.isEmpty()) return (Map<UUID, LerpingBossEvent>) m;
+                    if (val instanceof Map<?, ?> m && !m.isEmpty()) {
                         Object firstVal = m.values().iterator().next();
                         if (firstVal instanceof LerpingBossEvent) {
                             return (Map<UUID, LerpingBossEvent>) m;
@@ -286,20 +326,52 @@ public final class HudContextScanner {
 
     private JsonObject readTitlesAndActionbar(Gui gui) {
         JsonObject out = new JsonObject();
-        // Recent actionbar/overlay from ClientReceiveMessageEvents
-        if (!lastOverlayText.isEmpty() && (System.currentTimeMillis() - lastOverlayTimestampMs) <= 15_000L) {
-            out.addProperty("actionbar", lastOverlayText);
-        }
-        // Best-effort read of active Gui title / subtitle Component fields
-        try {
-            int titleTicks = readIntFieldByHint(gui, "titleTime", "field_2017");
-            if (titleTicks > 0) {
-                String title = readComponentFieldByHint(gui, "title", "field_2039");
-                String subtitle = readComponentFieldByHint(gui, "subtitle", "field_2029");
-                if (title != null && !title.isEmpty()) out.addProperty("title", title);
-                if (subtitle != null && !subtitle.isEmpty()) out.addProperty("subtitle", subtitle);
+        String actionbar = "";
+        int titleTicks = 0;
+        String title = null;
+        String subtitle = null;
+
+        if (gui instanceof GuiAccessor acc) {
+            try {
+                int overlayTicks = acc.mcmcp$getOverlayMessageTime();
+                Component overlayComp = acc.mcmcp$getOverlayMessageString();
+                if (overlayTicks > 0 && overlayComp != null) {
+                    actionbar = sanitizeText(overlayComp.getString());
+                }
+                titleTicks = acc.mcmcp$getTitleTime();
+                if (titleTicks > 0) {
+                    Component t = acc.mcmcp$getTitle();
+                    Component st = acc.mcmcp$getSubtitle();
+                    if (t != null) title = sanitizeText(t.getString());
+                    if (st != null) subtitle = sanitizeText(st.getString());
+                }
+            } catch (Throwable ignored) {
             }
-        } catch (Throwable ignored) {
+        } else {
+            // Fallback with verified 1.21.11 Intermediary field names
+            try {
+                int overlayTicks = readIntFieldByHint(gui, "overlayMessageTime", "field_2041");
+                if (overlayTicks > 0) {
+                    String ov = readComponentFieldByHint(gui, "overlayMessageString", "field_2018");
+                    if (ov != null) actionbar = ov;
+                }
+                titleTicks = readIntFieldByHint(gui, "titleTime", "field_2023");
+                if (titleTicks > 0) {
+                    title = readComponentFieldByHint(gui, "title", "field_2016");
+                    subtitle = readComponentFieldByHint(gui, "subtitle", "field_2039");
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        if (actionbar.isEmpty() && !lastOverlayText.isEmpty() && (System.currentTimeMillis() - lastOverlayTimestampMs) <= 15_000L) {
+            actionbar = lastOverlayText;
+        }
+        if (!actionbar.isEmpty()) out.addProperty("actionbar", actionbar);
+        if (titleTicks > 0) {
+            out.addProperty("titleTicksRemaining", titleTicks);
+            if (title != null && !title.isEmpty()) out.addProperty("title", title);
+            if (subtitle != null && !subtitle.isEmpty()) out.addProperty("subtitle", subtitle);
         }
         return out;
     }

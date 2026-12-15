@@ -18,13 +18,13 @@ flowchart LR
     Dispatch --> JS["Sandboxed Rhino JS Engine (One-Shot + Persistent Tick/Packet Hooks)"]
 ```
 
-## Key Highlights (v1.3.0)
+## Key Highlights (v1.3.1)
 
 - **1-Call Orientation & Delta Mode (`get_snapshot`)**: Fetch world, player, crosshair, GUI, nearby entities, optional compact HUD (`includeHud=true`), recent `WARN`/`ERROR` logs (auto-symbolized), and MCP safety flags — plus `sinceSeq` delta updates that send only changed keys.
-- **Multiplayer HUD & Zero-Polling Wait (`get_hud_context`, `wait_for`)**: Read sanitized Chat HUD, Scoreboard Sidebar, Bossbars, and Actionbar/Titles without screenshots, and wait on Virtual Threads for `gui_open`, `chat_match`, `packet_seen`, `move_done`, or `world_change`.
-- **Spatial Awareness & Local A\* (`local_map`, `move_to(pathfind=true)`)**: Compact 2D ASCII walkability grid (`P . ^ v ! #`) and bounded 3D A* pathfinding with smoothed yaw rotation (`25°/tick`) and hazard avoidance.
+- **Multiplayer HUD & Race-Free Wait (`get_hud_context`, `wait_for`)**: Read sanitized Chat HUD, Scoreboard Sidebar, Bossbars, and Actionbar/Titles via Loom-remapped Mixin `@Accessor`s, and wait race-free on Virtual Threads with `sinceSeq` / `sinceId` for `gui_open`, `chat_match`, `packet_seen`, `move_done`, or `world_change`.
+- **Spatial Awareness & 8-Dir Terrain A\* (`local_map`, `move_to(pathfind=true)`)**: Compact 2D ASCII walkability grid (`P . ^ v ! #`) and bounded 8-direction A* with corner-clearance, `VoxelShape` carpet/fence/wall/liquid awareness, smoothed yaw (`25°/tick`), and hazard avoidance.
 - **2-Tier MCP Skill Mapping (`minecraft://skills/*`)**: Progressive-disclosure playbooks (`perf-audit`, `mixin-conflict`, `server-gui`, `packet-trace`, `rhino-script`, `multiplayer-mod-dev`) portable across every MCP client.
-- **Multi-Tool Batching & Action Receipts**: Execute up to 15 tools in 1 HTTP round-trip (`batch_call`), with `before -> after` action receipts and `SymbolResolver` Intermediary ↔ Mojang translation.
+- **Multi-Tool Batching & Full Action Receipts**: Execute up to 15 tools in 1 HTTP round-trip (`batch_call`), with `before -> after` receipts on `interact_world`, `interact_gui`, and `send_chat`, plus full 1.21.11 class/field/method `SymbolResolver` (`scripts/export_mappings.py` -> `config/mcmcp_mappings.tiny.gz`).
 - **Hardened Local-Only Security**: Forced loopback binding (`127.0.0.1`), anti-spoofing `Origin` validation, constant-time Bearer token auth, 2 MB body cap, Rhino `ClassShutter` + instruction/timeout watchdog, and instant **F9** emergency kill switch.
 
 ## Build & Install
@@ -36,7 +36,12 @@ Requires **JDK 21** and **Fabric Loader + Fabric API (1.21.11)**.
 ```
 
 Install the remapped JAR into your Fabric 1.21.11 `mods/` folder:
-- `build/libs/minecraft-mcp-1.3.0.jar`
+- `build/libs/minecraft-mcp-1.3.1.jar`
+
+Optional full 1.21.11 Intermediary -> Mojang symbolizer (10k+ classes, 81k+ fields/methods, ~744 KB):
+```powershell
+python scripts/export_mappings.py --out "<instance>/config/mcmcp_mappings.tiny.gz"
+```
 
 ## Configuration & Security
 

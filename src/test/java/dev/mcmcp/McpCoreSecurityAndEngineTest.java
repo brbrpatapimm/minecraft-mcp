@@ -140,7 +140,7 @@ class McpCoreSecurityAndEngineTest {
             assertTrue(initRes.headers().firstValue("Mcp-Session-Id").isPresent());
             JsonObject initJson = JsonParser.parseString(initRes.body()).getAsJsonObject();
             JsonObject initResult = initJson.getAsJsonObject("result");
-            assertEquals("1.3.0", initResult.getAsJsonObject("serverInfo").get("version").getAsString());
+            assertEquals("1.3.1", initResult.getAsJsonObject("serverInfo").get("version").getAsString());
             assertTrue(initResult.has("instructions") && initResult.get("instructions").getAsString().contains("get_snapshot"));
             assertTrue(initResult.get("instructions").getAsString().contains("minecraft://skills"));
             assertTrue(initResult.getAsJsonObject("capabilities").has("resources"));
@@ -431,5 +431,107 @@ class McpCoreSecurityAndEngineTest {
         assertEquals(180.0f, next, 0.01f);
         float exact = ActionSimulator.stepAngleToward(10.0f, 22.0f, 25.0f);
         assertEquals(22.0f, exact, 0.01f);
+    }
+
+    @Test
+    void eventWaiterSinceSeqEliminatesChatAndPacketRaceCondition() {
+        SafetyGuard guard = new SafetyGuard();
+        HudContextScanner hud = new HudContextScanner(null, 50);
+        PacketInspector packets = new PacketInspector(200, false);
+        EventWaiter waiter = new EventWaiter(null, guard, hud, packets, null);
+
+        long seqBefore = hud.getLatestChatSeq();
+        hud.recordChat("game", "§a[AkumaMC] Teleported to farm!");
+        assertTrue(hud.getLatestChatSeq() > seqBefore);
+
+        // Even though message arrived BEFORE wait_for was called, sinceSeq finds it immediately in buffer
+        JsonObject chatArgs = new JsonObject();
+        chatArgs.addProperty("event", "chat_match");
+        chatArgs.addProperty("filter", "Teleported to farm");
+        chatArgs.addProperty("sinceSeq", seqBefore);
+        chatArgs.addProperty("timeoutMs", 500);
+
+        JsonObject chatRes = waiter.waitFor(chatArgs);
+        assertTrue(chatRes.get("matched").getAsBoolean());
+        assertTrue(chatRes.get("fromBuffer").getAsBoolean());
+        assertTrue(chatRes.getAsJsonObject("data").get("text").getAsString().contains("Teleported to farm"));
+
+        // Using latest seq skips already-seen message and times out cleanly
+        JsonObject afterArgs = new JsonObject();
+        afterArgs.addProperty("event", "chat_match");
+        afterArgs.addProperty("filter", "Teleported to farm");
+        afterArgs.addProperty("sinceSeq", hud.getLatestChatSeq());
+        afterArgs.addProperty("timeoutMs", 150);
+        JsonObject afterRes = waiter.waitFor(afterArgs);
+        assertFalse(afterRes.get("matched").getAsBoolean());
+        assertTrue(afterRes.get("timedOut").getAsBoolean());
+    }
+
+    @Test
+    void localPathfinderDiagonalAndTallBarrierFenceRespect() {
+        // Flat floor y=63, fence wall across x=3 from z=-3..3 except gap at z=4
+        LocalPathfinder.GridAccess grid = new LocalPathfinder.GridAccess() {
+            @Override
+            public boolean isSolid(int x, int y, int z) {
+                if (y == 63) return true;
+                return x == 3 && y == 64 && z >= -3 && z <= 3;
+            }
+
+            @Override
+            public boolean isTallBarrier(int x, int y, int z) {
+                return x == 3 && y == 64 && z >= -3 && z <= 3;
+            }
+
+            @Override
+            public boolean isHazard(int x, int y, int z) {
+                return false;
+            }
+        };
+
+        LocalPathfinder.PathResult res = LocalPathfinder.findPath(
+                grid,
+                new LocalPathfinder.NodePos(0, 64, 0),
+                new LocalPathfinder.NodePos(6, 64, 0),
+                16,
+                1000
+        );
+        assertTrue(res.found(), "Should route around fence barrier via gap");
+        // Verify no waypoint lands on top of the 1.5-tall fence (x=3, y=65)
+        for (LocalPathfinder.NodePos wp : res.waypoints()) {
+            assertFalse(wp.x() == 3 && wp.y() == 65 && wp.z() >= -3 && wp.z() <= 3,
+                    "Path must not attempt to jump onto tall fence barrier");
+        }
+
+        // Diagonal open floor should reach (4, 64, 4) in very few waypoints
+        LocalPathfinder.GridAccess open = new LocalPathfinder.GridAccess() {
+            @Override public boolean isSolid(int x, int y, int z) { return y == 63; }
+            @Override public boolean isHazard(int x, int y, int z) { return false; }
+        };
+        LocalPathfinder.PathResult diag = LocalPathfinder.findPath(
+                open,
+                new LocalPathfinder.NodePos(0, 64, 0),
+                new LocalPathfinder.NodePos(5, 64, 5),
+                12,
+                500
+        );
+        assertTrue(diag.found());
+        assertTrue(diag.waypoints().size() <= 3, "Diagonal straight line should simplify to <=3 waypoints");
+    }
+
+    @Test
+    void symbolResolverQualifiedMemberLookupFromTinyV2() throws Exception {
+        Path tmp = Files.createTempFile("mcmcp_map_", ".tiny");
+        try {
+            Files.writeString(tmp, "tiny\t2\t0\tintermediary\tnamed\n"
+                    + "c\tnet/minecraft/class_329\tnet/minecraft/client/gui/Gui\n"
+                    + "\tf\t_\tfield_2023\ttitleTime\n"
+                    + "\tm\t_\tmethod_1753\trender\n");
+            SymbolResolver resolver = new SymbolResolver(tmp);
+            assertEquals("titleTime", resolver.toReadableMember("net.minecraft.class_329", "field_2023"));
+            assertEquals("render", resolver.toReadableMember("net.minecraft.class_329", "method_1753"));
+            assertNull(resolver.toReadableMember("net.minecraft.class_329", "alreadyReadable"));
+        } finally {
+            Files.deleteIfExists(tmp);
+        }
     }
 }
