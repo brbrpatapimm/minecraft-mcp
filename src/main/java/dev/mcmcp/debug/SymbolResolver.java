@@ -157,6 +157,14 @@ public final class SymbolResolver {
         return o;
     }
 
+    /**
+     * Alias for annotateLogger - formats a class/logger name with human-readable annotation.
+     * Returns the original name unchanged if no mapping is found.
+     */
+    public String formatClassName(String className) {
+        return annotateLogger(className);
+    }
+
     private void ensureExternalLoaded() {
         if (externalLoaded) return;
         synchronized (this) {

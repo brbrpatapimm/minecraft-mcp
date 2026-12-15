@@ -24,7 +24,7 @@ public final class McpSkillRegistry {
     public static void registerAll(McpHttpServer server) {
         Map<String, SkillDoc> skills = buildSkills();
 
-        StringBuilder indexMd = new StringBuilder("# Minecraft MCP v1.3 — Skill Mapping Index\n\n");
+        StringBuilder indexMd = new StringBuilder("# Minecraft MCP v1.4 — Skill Mapping Index\n\n");
         indexMd.append("Read a specific skill URI via `resources/read` only when needed to keep context compact.\n\n");
         for (SkillDoc doc : skills.values()) {
             indexMd.append("- `").append(doc.uri()).append("` — **").append(doc.title()).append("**: ").append(doc.summary()).append("\n");
@@ -99,9 +99,11 @@ public final class McpSkillRegistry {
                    - Trigger command/NPC (`send_chat` or `interact_world(action="interact_entity", entityId=...)`).
                    - For chat replies, pass `receipt.chatSeqBefore` as `sinceSeq` to `wait_for(event="chat_match", sinceSeq=..., timeoutMs=4000)` (zero race condition).
                    - For server menus, call `wait_for(event="gui_open", timeoutMs=4000)` instead of polling `get_snapshot`.
-                   - Call `inspect_gui(includeEmptySlots=false)` -> `interact_gui(action="click_slot", slotIndex=...)`.
+                   - For container menus: `inspect_gui(includeEmptySlots=false)` -> `interact_gui(action="click_slot", slotIndex=...)`.
+                   - For mod/non-container screens: `screen_ui(action="inspect")` -> `screen_ui(action="click_widget"|"set_text_field", ...)`.
                    - Read the returned `receipt` (`beforeScreen -> afterScreen`, `containerChanged`) to verify the click in 1 step.
-                3. **Delta Updates**: On subsequent checks, pass `sinceSeq` to `get_snapshot` to fetch only changes.
+                   3. **Local Status Feedback**: Use `send_chat(message="...", localOnly=true)` to notify the user on screen without sending server chat.
+                   4. **Delta Updates**: On subsequent checks, pass `sinceSeq` to `get_snapshot` to fetch only changes.
                 """
         ));
 
@@ -138,10 +140,10 @@ public final class McpSkillRegistry {
                 """
                 # Skill: Multiplayer Client Mod Development
                 1. **Observe Live**: `batch_call([get_snapshot(includeHud=true), get_hud_context(chatLimit=20), scan_entities(radius=64, maxResults=25)])`.
-                2. **Map Server Mechanics**: Inspect custom chest GUIs (`inspect_gui`), holograms (`armor_stand`/`item_display`), scoreboard lines, and S2C packets.
-                3. **Prototype Without Restart**: Test logic via `run_script` / `manage_scripts` and visualize geometry via `set_overlay`.
-                4. **Anti-Cheat Safety**: When building movement/interaction mods, use smoothed camera rotation, natural `KeyMapping` inputs, and packet rate limits.
-                5. **Verify Built Mod**: Check `inspect_mixins` + `get_metrics` + `query_logs(minLevel="WARN")` + `capture_screenshot`.
+                2. **Map Server Mechanics**: Inspect chest GUIs (`inspect_gui`), mod UI widgets (`screen_ui`), registries (`list_registry`), tick-level block changes/ghost blocks (`watch_blocks`), holograms, scoreboard lines, and S2C packets.
+                3. **Prototype Without Restart**: Test logic via `run_script` / `manage_scripts`, visualize geometry via `set_overlay`, and display local debug notices via `send_chat(localOnly=true)`.
+                4. **Anti-Cheat Safety**: Use smoothed camera rotation, natural `KeyMapping` inputs, and packet rate limits.
+                5. **Verify Built Mod & E2E**: Check `inspect_mixins` + `get_metrics` + `query_logs(minLevel="WARN")` + `query_logs(source="crash_reports")` + `capture_screenshot(marks=true)` + `record_actions` / `scripts/mcp_e2e_runner.py` + `session_control(action="join_world")`.
                 """
         ));
 

@@ -11,13 +11,22 @@ import org.apache.logging.log4j.core.config.Configuration;
 import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.apache.logging.log4j.core.config.Property;
 
+import net.fabricmc.loader.api.FabricLoader;
+
+import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayDeque;
+import java.util.Comparator;
 import java.util.Deque;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
+import java.util.stream.Stream;
 
 public final class LogCaptureAppender extends AbstractAppender {
     private static final String APPENDER_NAME = "McMcpLogCapture";
@@ -50,10 +59,15 @@ public final class LogCaptureAppender extends AbstractAppender {
     private final Deque<LogEntry> buffer = new ArrayDeque<>();
     private final AtomicLong nextId = new AtomicLong(1);
     private volatile boolean attached = false;
+    private volatile SymbolResolver symbolResolver;
 
     public LogCaptureAppender(int maxEntries) {
         super(APPENDER_NAME, null, null, true, Property.EMPTY_ARRAY);
         this.maxEntries = Math.max(100, maxEntries);
+    }
+
+    public void setSymbolResolver(SymbolResolver symbolResolver) {
+        this.symbolResolver = symbolResolver;
     }
 
     public synchronized void attach() {
@@ -136,7 +150,9 @@ public final class LogCaptureAppender extends AbstractAppender {
             for (LogEntry e : buffer) {
                 if (e.id() <= sinceId) continue;
                 if (levelRank(e.level()) < minRank) continue;
-                if (loggerLower != null && !e.logger().toLowerCase(Locale.ROOT).contains(loggerLower)) continue;
+                String formattedLogger = symbolResolver != null ? symbolResolver.formatClassName(e.logger()) : e.logger();
+                if (loggerLower != null && !e.logger().toLowerCase(Locale.ROOT).contains(loggerLower)
+                        && !formattedLogger.toLowerCase(Locale.ROOT).contains(loggerLower)) continue;
                 if (pattern != null) {
                     boolean hit = pattern.matcher(e.message()).find()
                             || (e.throwable() != null && pattern.matcher(e.throwable()).find());
@@ -149,17 +165,90 @@ public final class LogCaptureAppender extends AbstractAppender {
                 matched.addLast(e);
             }
             for (LogEntry e : matched) {
-                items.add(e.toJson());
+                JsonObject obj = e.toJson();
+                if (symbolResolver != null && e.logger() != null && !e.logger().isEmpty()) {
+                    obj.addProperty("logger", symbolResolver.formatClassName(e.logger()));
+                }
+                items.add(obj);
             }
         }
 
         JsonObject res = new JsonObject();
+        res.addProperty("ok", true);
+        res.addProperty("source", "live");
         res.addProperty("attached", attached);
         res.addProperty("buffered", bufferedCount);
         res.addProperty("latestId", latestId);
         res.addProperty("matched", totalMatched);
         res.addProperty("returned", items.size());
         res.add("entries", items);
+        return res;
+    }
+
+    public JsonObject readCrashReports(int limit, int maxChars) {
+        Path dir = FabricLoader.getInstance().getGameDir().resolve("crash-reports");
+        return readCrashReportsFromDir(dir, limit, maxChars);
+    }
+
+    public static JsonObject readCrashReportsFromDir(Path crashDir, int limit, int maxChars) {
+        int safeLimit = Math.max(1, Math.min(limit <= 0 ? 3 : limit, 10));
+        int safeChars = Math.max(500, Math.min(maxChars <= 0 ? 4000 : maxChars, 16000));
+        JsonObject res = new JsonObject();
+        res.addProperty("ok", true);
+        res.addProperty("source", "crash_reports");
+        res.addProperty("directory", crashDir.toAbsolutePath().toString());
+        JsonArray reports = new JsonArray();
+        if (!Files.isDirectory(crashDir)) {
+            res.addProperty("count", 0);
+            res.add("reports", reports);
+            return res;
+        }
+        try (Stream<Path> stream = Files.list(crashDir)) {
+            List<Path> files = stream
+                    .filter(p -> Files.isRegularFile(p) && p.getFileName().toString().endsWith(".txt"))
+                    .sorted(Comparator.comparingLong((Path p) -> {
+                        try {
+                            return Files.getLastModifiedTime(p).toMillis();
+                        } catch (IOException e) {
+                            return 0L;
+                        }
+                    }).reversed())
+                    .limit(safeLimit)
+                    .toList();
+            for (Path f : files) {
+                JsonObject item = new JsonObject();
+                item.addProperty("file", f.getFileName().toString());
+                item.addProperty("path", f.toAbsolutePath().toString());
+                try {
+                    item.addProperty("lastModifiedMs", Files.getLastModifiedTime(f).toMillis());
+                    String content = Files.readString(f, StandardCharsets.UTF_8);
+                    item.addProperty("totalChars", content.length());
+                    // Extract description line if present
+                    String desc = "";
+                    for (String line : content.split("\\R")) {
+                        if (line.startsWith("Description:")) {
+                            desc = line.substring("Description:".length()).trim();
+                            break;
+                        }
+                    }
+                    if (!desc.isEmpty()) item.addProperty("description", desc);
+                    if (content.length() > safeChars) {
+                        item.addProperty("content", content.substring(0, safeChars) + "\n...[truncated]");
+                        item.addProperty("truncated", true);
+                    } else {
+                        item.addProperty("content", content);
+                        item.addProperty("truncated", false);
+                    }
+                } catch (IOException ioe) {
+                    item.addProperty("error", ioe.getMessage());
+                }
+                reports.add(item);
+            }
+        } catch (IOException e) {
+            res.addProperty("error", "Failed to list crash reports: " + e.getMessage());
+        }
+        res.addProperty("count", reports.size());
+        res.add("reports", reports);
         return res;
     }
 

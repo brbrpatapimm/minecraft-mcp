@@ -27,7 +27,9 @@ import net.minecraft.core.Direction;
 import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.InteractionResult;
+import net.minecraft.network.chat.Component;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.inventory.AbstractContainerMenu;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.phys.BlockHitResult;
@@ -582,20 +584,35 @@ public final class ActionSimulator {
     }
 
     public JsonObject sendChat(String message) {
-        assertAllowed();
+        return sendChat(message, false, false);
+    }
+
+    public JsonObject sendChat(String message, boolean localOnly, boolean overlay) {
         if (message == null || message.isBlank()) {
             throw new IllegalArgumentException("message cannot be empty.");
+        }
+        if (!localOnly) {
+            safetyGuard.requireInputAllowed();
         }
         return dispatcher.call(() -> {
             Minecraft mc = Minecraft.getInstance();
             LocalPlayer player = requirePlayer(mc);
+            String trimmed = message.trim();
+            if (localOnly) {
+                player.displayClientMessage(Component.literal(trimmed), overlay);
+                JsonObject res = new JsonObject();
+                res.addProperty("ok", true);
+                res.addProperty("type", overlay ? "local_actionbar" : "local_chat");
+                res.addProperty("localOnly", true);
+                res.addProperty("displayed", trimmed);
+                return res;
+            }
             if (player.connection == null) {
                 throw new IllegalStateException("Not connected to a server/world.");
             }
             long chatSeqBefore = hudScanner != null ? hudScanner.getLatestChatSeq() : 0L;
             String beforeScreen = mc.screen != null ? mc.screen.getClass().getSimpleName() : "none";
             String dimension = mc.level != null ? mc.level.dimension().identifier().toString() : "none";
-            String trimmed = message.trim();
             boolean isCommand = trimmed.startsWith("/");
             if (isCommand) {
                 player.connection.sendCommand(trimmed.substring(1));
@@ -605,6 +622,7 @@ public final class ActionSimulator {
             JsonObject res = new JsonObject();
             res.addProperty("ok", true);
             res.addProperty("type", isCommand ? "command" : "chat");
+            res.addProperty("localOnly", false);
             res.addProperty("sent", trimmed);
             JsonObject receipt = new JsonObject();
             receipt.addProperty("chatSeqBefore", chatSeqBefore);
@@ -617,12 +635,29 @@ public final class ActionSimulator {
     }
 
     public JsonObject captureScreenshot(boolean includeBase64) {
+        return captureScreenshot(includeBase64, false);
+    }
+
+    private record MarkedEntity(int mark, int id, String uuid, String type, String name, double dist, int screenX, int screenY) {}
+
+    public JsonObject captureScreenshot(boolean includeBase64, boolean marks) {
         CompletableFuture<JsonObject> future = new CompletableFuture<>();
         Minecraft mc = Minecraft.getInstance();
         mc.execute(() -> {
             try {
+                final List<MarkedEntity> projectedMarks = new ArrayList<>();
+                if (marks && mc.level != null && mc.player != null && mc.gameRenderer != null) {
+                    int fbW = mc.getMainRenderTarget().width;
+                    int fbH = mc.getMainRenderTarget().height;
+                    collectVisibleMarks(mc, fbW, fbH, projectedMarks);
+                }
                 Screenshot.takeScreenshot(mc.getMainRenderTarget(), (NativeImage image) -> {
                     try (image) {
+                        if (marks && !projectedMarks.isEmpty()) {
+                            for (MarkedEntity m : projectedMarks) {
+                                drawEntityMarkBadge(image, m.screenX(), m.screenY(), m.mark());
+                            }
+                        }
                         Path dir = FabricLoader.getInstance().getGameDir().resolve("screenshots").resolve("mcmcp");
                         Files.createDirectories(dir);
                         Path outFile = dir.resolve("mcp_" + System.currentTimeMillis() + ".png");
@@ -633,6 +668,23 @@ public final class ActionSimulator {
                         res.addProperty("path", outFile.toAbsolutePath().toString());
                         res.addProperty("width", image.getWidth());
                         res.addProperty("height", image.getHeight());
+                        if (marks) {
+                            JsonArray arr = new JsonArray();
+                            for (MarkedEntity m : projectedMarks) {
+                                JsonObject o = new JsonObject();
+                                o.addProperty("mark", m.mark());
+                                o.addProperty("id", m.id());
+                                o.addProperty("uuid", m.uuid());
+                                o.addProperty("type", m.type());
+                                o.addProperty("name", m.name());
+                                o.addProperty("dist", Math.round(m.dist() * 100.0) / 100.0);
+                                o.addProperty("screenX", m.screenX());
+                                o.addProperty("screenY", m.screenY());
+                                arr.add(o);
+                            }
+                            res.add("markedEntities", arr);
+                            res.addProperty("markCount", arr.size());
+                        }
                         if (includeBase64) {
                             byte[] pngBytes = Files.readAllBytes(outFile);
                             res.addProperty("mimeType", "image/png");
@@ -651,6 +703,107 @@ public final class ActionSimulator {
             return future.get(8, TimeUnit.SECONDS);
         } catch (Exception e) {
             throw new RuntimeException("Screenshot capture failed: " + e.getMessage(), e);
+        }
+    }
+
+    private static void collectVisibleMarks(Minecraft mc, int fbW, int fbH, List<MarkedEntity> out) {
+        var cam = mc.gameRenderer.getMainCamera();
+        Vec3 camPos = cam.position();
+        double yawRad = Math.toRadians(cam.yRot());
+        double pitchRad = Math.toRadians(cam.xRot());
+        // Camera basis vectors in Minecraft world space (+Z south at yaw=0, -X east, +Y up)
+        Vec3 forward = new Vec3(-Math.sin(yawRad) * Math.cos(pitchRad), -Math.sin(pitchRad), Math.cos(yawRad) * Math.cos(pitchRad));
+        Vec3 right = new Vec3(-Math.cos(yawRad), 0.0, -Math.sin(yawRad));
+        Vec3 up = right.cross(forward).normalize();
+        double fovDeg = mc.options.fov().get();
+        double tanHalfFovY = Math.tan(Math.toRadians(fovDeg) * 0.5);
+        double aspect = (double) Math.max(1, fbW) / (double) Math.max(1, fbH);
+        double tanHalfFovX = tanHalfFovY * aspect;
+
+        List<Entity> candidates = new ArrayList<>();
+        for (Entity e : mc.level.entitiesForRendering()) {
+            if (e == mc.player || !e.isAlive()) continue;
+            if (!(e instanceof LivingEntity)) continue;
+            double dist = e.position().distanceTo(camPos);
+            if (dist <= 32.0) candidates.add(e);
+        }
+        candidates.sort((a, b) -> Double.compare(a.position().distanceToSqr(camPos), b.position().distanceToSqr(camPos)));
+
+        int markNum = 1;
+        for (Entity e : candidates) {
+            if (markNum > 20) break;
+            Vec3 target = e.position().add(0, e.getBbHeight() * 0.65, 0);
+            Vec3 rel = target.subtract(camPos);
+            double depth = rel.dot(forward);
+            if (depth <= 0.4) continue;
+            double rx = rel.dot(right) / (depth * tanHalfFovX);
+            double ry = rel.dot(up) / (depth * tanHalfFovY);
+            if (Math.abs(rx) > 0.96 || Math.abs(ry) > 0.96) continue;
+            int px = (int) Math.round((rx * 0.5 + 0.5) * fbW);
+            int py = (int) Math.round((0.5 - ry * 0.5) * fbH);
+            String typeId = net.minecraft.core.registries.BuiltInRegistries.ENTITY_TYPE.getKey(e.getType()).toString();
+            String name = HudContextScanner.sanitizeText(e.getDisplayName().getString());
+            out.add(new MarkedEntity(markNum++, e.getId(), e.getStringUUID(), typeId, name, rel.length(), px, py));
+        }
+    }
+
+    private static final String[] DIGIT_FONT_3X5 = {
+            "111101101101111", // 0
+            "010110010010111", // 1
+            "111001111100111", // 2
+            "111001111001111", // 3
+            "101101111001001", // 4
+            "111100111001111", // 5
+            "111100111101111", // 6
+            "111001001001001", // 7
+            "111101111101111", // 8
+            "111101111001111"  // 9
+    };
+
+    private static void drawEntityMarkBadge(NativeImage img, int cx, int cy, int num) {
+        String text = Integer.toString(num);
+        int scale = Math.max(2, img.getHeight() / 360);
+        int charW = 3 * scale;
+        int charH = 5 * scale;
+        int gap = scale;
+        int pad = 2 * scale;
+        int boxW = text.length() * charW + Math.max(0, text.length() - 1) * gap + pad * 2;
+        int boxH = charH + pad * 2;
+        int x0 = Math.max(1, Math.min(img.getWidth() - boxW - 2, cx - boxW / 2));
+        int y0 = Math.max(1, Math.min(img.getHeight() - boxH - 2, cy - boxH / 2));
+
+        int bg = 0xE610141C;      // dark badge (ARGB)
+        int border = 0xFFFFD43B;  // bright amber border
+        int fg = 0xFFFFFFFF;      // white digits
+        for (int y = y0; y < y0 + boxH; y++) {
+            for (int x = x0; x < x0 + boxW; x++) {
+                boolean isBorder = (x == x0 || x == x0 + boxW - 1 || y == y0 || y == y0 + boxH - 1);
+                img.setPixel(x, y, isBorder ? border : bg);
+            }
+        }
+        int cursorX = x0 + pad;
+        int cursorY = y0 + pad;
+        for (int i = 0; i < text.length(); i++) {
+            int d = text.charAt(i) - '0';
+            if (d >= 0 && d <= 9) {
+                String bits = DIGIT_FONT_3X5[d];
+                for (int gy = 0; gy < 5; gy++) {
+                    for (int gx = 0; gx < 3; gx++) {
+                        if (bits.charAt(gy * 3 + gx) == '1') {
+                            for (int sy = 0; sy < scale; sy++) {
+                                for (int sx = 0; sx < scale; sx++) {
+                                    int px = cursorX + gx * scale + sx;
+                                    int py = cursorY + gy * scale + sy;
+                                    if (px >= 0 && px < img.getWidth() && py >= 0 && py < img.getHeight()) {
+                                        img.setPixel(px, py, fg);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cursorX += charW + gap;
         }
     }
 

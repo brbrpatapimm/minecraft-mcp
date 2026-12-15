@@ -1,7 +1,10 @@
 package dev.mcmcp;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import dev.mcmcp.action.ActionRecorder;
 import dev.mcmcp.action.ActionSimulator;
+import dev.mcmcp.action.ScreenUiController;
+import dev.mcmcp.action.SessionController;
 import dev.mcmcp.config.McpConfig;
 import dev.mcmcp.core.EventWaiter;
 import dev.mcmcp.core.MainThreadDispatcher;
@@ -11,10 +14,12 @@ import dev.mcmcp.debug.LogCaptureAppender;
 import dev.mcmcp.debug.MetricsProfiler;
 import dev.mcmcp.debug.PacketInspector;
 import dev.mcmcp.debug.ReflectionInspector;
+import dev.mcmcp.debug.RegistryInspector;
 import dev.mcmcp.debug.SymbolResolver;
 import dev.mcmcp.debug.VisualOverlayRenderer;
 import dev.mcmcp.mcp.McpHttpServer;
 import dev.mcmcp.mcp.McpToolRegistrar;
+import dev.mcmcp.scan.BlockWatcher;
 import dev.mcmcp.scan.GuiInspector;
 import dev.mcmcp.scan.HudContextScanner;
 import dev.mcmcp.scan.WorldScanner;
@@ -62,6 +67,11 @@ public final class MinecraftMcpMod implements ClientModInitializer {
     private ReflectionInspector reflection;
     private VisualOverlayRenderer overlay;
     private ActionSimulator actionSimulator;
+    private ScreenUiController screenUiController;
+    private BlockWatcher blockWatcher;
+    private RegistryInspector registryInspector;
+    private SessionController sessionController;
+    private ActionRecorder actionRecorder;
     private EventWaiter eventWaiter;
     private ScriptEngineService scriptEngine;
     private McpHttpServer mcpServer;
@@ -87,10 +97,16 @@ public final class MinecraftMcpMod implements ClientModInitializer {
         this.eventMonitor = new EventMonitor(config.eventBufferSize);
         this.logAppender = new LogCaptureAppender(config.logBufferSize);
         this.symbolResolver = new SymbolResolver();
+        this.logAppender.setSymbolResolver(symbolResolver);
         this.reflection = new ReflectionInspector(config, dispatcher, symbolResolver);
         this.overlay = new VisualOverlayRenderer(config, safetyGuard, () -> activeScripts.get() + (scriptEngine != null ? scriptEngine.getPersistentScriptCount() : 0));
         this.actionSimulator = new ActionSimulator(config, dispatcher, safetyGuard);
         this.actionSimulator.setHudScanner(hudScanner);
+        this.screenUiController = new ScreenUiController(config, dispatcher, safetyGuard);
+        this.blockWatcher = new BlockWatcher(dispatcher, safetyGuard);
+        this.registryInspector = new RegistryInspector();
+        this.sessionController = new SessionController(config, dispatcher, safetyGuard, () -> this.mcpServer);
+        this.actionRecorder = new ActionRecorder(hudScanner);
         this.eventWaiter = new EventWaiter(dispatcher, safetyGuard, hudScanner, packetInspector, actionSimulator);
         this.scriptEngine = new ScriptEngineService(
                 config,
@@ -112,6 +128,8 @@ public final class MinecraftMcpMod implements ClientModInitializer {
         hudScanner.registerFabricHooks();
         overlay.register();
         actionSimulator.registerHooks();
+        blockWatcher.registerHooks();
+        actionRecorder.registerHooks();
         scriptEngine.registerHooks();
         safetyGuard.registerStopHook(overlay::clearAll);
 
@@ -178,6 +196,11 @@ public final class MinecraftMcpMod implements ClientModInitializer {
                 reflection,
                 overlay,
                 actionSimulator,
+                screenUiController,
+                blockWatcher,
+                registryInspector,
+                sessionController,
+                actionRecorder,
                 scriptEngine,
                 activeScripts
         );

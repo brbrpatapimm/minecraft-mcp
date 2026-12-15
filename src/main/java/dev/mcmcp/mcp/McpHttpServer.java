@@ -18,9 +18,12 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.BindException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -37,7 +40,7 @@ public final class McpHttpServer {
     private static final Logger LOGGER = LoggerFactory.getLogger("mcmcp");
     private static final String PROTOCOL_VERSION = "2025-03-26";
     private static final String SERVER_NAME = "minecraft-universal-mcp";
-    private static final String SERVER_VERSION = "1.3.1";
+    private static final String SERVER_VERSION = "1.4.0";
     public static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
     private static final int MAX_SESSIONS = 128;
     private static final long SESSION_TTL_MS = 3_600_000L;
@@ -73,6 +76,8 @@ public final class McpHttpServer {
     private HttpServer server;
     private ExecutorService executor;
     private volatile boolean running;
+    private volatile int boundPort;
+    private volatile Path pidDiscoveryFile;
 
     public McpHttpServer(McpConfig config, SafetyGuard safetyGuard) {
         this.config = config;
@@ -132,14 +137,35 @@ public final class McpHttpServer {
         return running;
     }
 
+    public int getBoundPort() {
+        return boundPort > 0 ? boundPort : config.port;
+    }
+
     public String getEndpointUrl() {
-        return "http://" + config.host + ":" + config.port + "/mcp";
+        return "http://" + config.host + ":" + getBoundPort() + "/mcp";
     }
 
     public synchronized void start() throws IOException {
         if (running) return;
-        InetSocketAddress addr = new InetSocketAddress(config.host, config.port);
-        server = HttpServer.create(addr, 32);
+        IOException lastBindError = null;
+        int basePort = config.port;
+        for (int offset = 0; offset < 10; offset++) {
+            int candidatePort = basePort + offset;
+            if (candidatePort > 65535) break;
+            try {
+                InetSocketAddress addr = new InetSocketAddress(config.host, candidatePort);
+                server = HttpServer.create(addr, 32);
+                boundPort = candidatePort;
+                lastBindError = null;
+                break;
+            } catch (BindException be) {
+                lastBindError = be;
+                LOGGER.warn("[mcmcp] Port {} already in use, trying next port...", candidatePort);
+            }
+        }
+        if (server == null) {
+            throw lastBindError != null ? lastBindError : new IOException("Could not bind any port starting at " + basePort);
+        }
         executor = Executors.newVirtualThreadPerTaskExecutor();
         server.setExecutor(executor);
 
@@ -148,11 +174,13 @@ public final class McpHttpServer {
 
         server.start();
         running = true;
+        writeDiscoveryFiles();
         LOGGER.info("[mcmcp] Embedded MCP HTTP server listening on {} ({} tools registered)", getEndpointUrl(), tools.size());
     }
 
     public synchronized void stop() {
         running = false;
+        cleanupDiscoveryFiles();
         if (server != null) {
             try {
                 server.stop(1);
@@ -162,6 +190,45 @@ public final class McpHttpServer {
         if (executor != null) {
             executor.shutdownNow();
             executor = null;
+        }
+    }
+
+    private void writeDiscoveryFiles() {
+        if (!config.writeDiscoveryFile) return;
+        try {
+            Path homeDir = Path.of(System.getProperty("user.home", "."), ".mcmcp");
+            Path bridgesDir = homeDir.resolve("bridges");
+            Files.createDirectories(bridgesDir);
+            long pid = ProcessHandle.current().pid();
+            String name = (config.instanceName != null && !config.instanceName.isBlank())
+                    ? config.instanceName.trim()
+                    : "mc-" + pid;
+            JsonObject payload = new JsonObject();
+            payload.addProperty("name", name);
+            payload.addProperty("pid", pid);
+            payload.addProperty("host", config.host);
+            payload.addProperty("port", getBoundPort());
+            payload.addProperty("url", getEndpointUrl());
+            payload.addProperty("authToken", config.authToken);
+            payload.addProperty("version", SERVER_VERSION);
+            payload.addProperty("startedAtMs", System.currentTimeMillis());
+            String json = JsonUtil.PRETTY_GSON.toJson(payload);
+            Path perPid = bridgesDir.resolve(pid + ".json");
+            Files.writeString(perPid, json, StandardCharsets.UTF_8);
+            Files.writeString(homeDir.resolve("bridge.json"), json, StandardCharsets.UTF_8);
+            this.pidDiscoveryFile = perPid;
+        } catch (Throwable t) {
+            LOGGER.warn("[mcmcp] Failed to write bridge discovery file: {}", t.getMessage());
+        }
+    }
+
+    private void cleanupDiscoveryFiles() {
+        Path f = this.pidDiscoveryFile;
+        this.pidDiscoveryFile = null;
+        if (f != null) {
+            try {
+                Files.deleteIfExists(f);
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -351,10 +418,10 @@ public final class McpHttpServer {
                 serverInfo.addProperty("version", SERVER_VERSION);
                 result.add("serverInfo", serverInfo);
                 result.addProperty("instructions",
-                        "Universal Minecraft 1.21.11 Fabric Client MCP v1.3. " +
-                        "FAST START: Call get_snapshot first (supports sinceSeq delta mode & includeHud=true). " +
-                        "EFFICIENCY: Use batch_call (max 15 tools/RTT), wait_for (zero-polling gui_open/chat_match/packet_seen/move_done/world_change), get_hud_context (chat/scoreboard/bossbars/titles without screenshots), local_map (2D walkability), and move_to(pathfind=true) for A* navigation. " +
-                        "REFLECTION: inspect_class & inspect_mixins accept short aliases (Minecraft, Gui, GameRenderer, LevelRenderer, ClientLevel, LocalPlayer, Connection, Screen) and auto-symbolize Intermediary names. " +
+                        "Universal Minecraft 1.21.11 Fabric Client MCP v1.4. " +
+                        "FAST START: Call get_snapshot first (sinceSeq delta mode & includeHud=true). " +
+                        "EFFICIENCY: batch_call (max 15/RTT), wait_for (zero-polling), get_hud_context, local_map, move_to(pathfind=true), watch_blocks (tick block diff), screen_ui (mod GUI widgets), list_registry, session_control, record_actions, send_chat(localOnly=true), capture_screenshot(marks=true), query_logs(source='crash_reports'). " +
+                        "REFLECTION: inspect_class & inspect_mixins accept short aliases and auto-symbolize Intermediary names. " +
                         McpSkillRegistry.COMPACT_SKILL_INDEX + " " +
                         "SAFETY: readOnlyHint=true tools never mutate state. Press F9 or safety_control(action='stop') for instant kill switch.");
 

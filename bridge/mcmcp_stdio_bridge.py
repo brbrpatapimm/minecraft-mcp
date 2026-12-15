@@ -9,8 +9,9 @@ Usage:
   python mcmcp_stdio_bridge.py [--url http://127.0.0.1:25580/mcp] [--token mcmcp_xxx] [--config path/to/mcmcp.json]
 
 Environment variables:
-  MCMCP_URL          Override MCP endpoint URL (default: http://127.0.0.1:25580/mcp)
-  MCMCP_TOKEN        Override bearer token (auto-detected from config/mcmcp.json if omitted)
+  MCMCP_URL          Override MCP endpoint URL (default: auto-discovered from ~/.mcmcp/bridge.json or config/mcmcp.json)
+  MCMCP_TOKEN        Override bearer token (auto-detected from ~/.mcmcp/bridge.json or config/mcmcp.json)
+  MCMCP_INSTANCE     Optional instance name or PID to select from ~/.mcmcp/bridges/<pid>.json
   MCMCP_CONFIG       Path to Minecraft config/mcmcp.json
   MCMCP_TIMEOUT_SEC  HTTP request timeout in seconds (default: 15)
 """
@@ -50,7 +51,32 @@ def discover_config_paths() -> list[Path]:
     return candidates
 
 
+def load_discovery_config(instance_filter: str | None) -> dict[str, Any]:
+    base = Path.home() / ".mcmcp"
+    bridges_dir = base / "bridges"
+    if instance_filter and bridges_dir.is_dir():
+        needle = instance_filter.strip().lower()
+        for p in sorted(bridges_dir.glob("*.json"), key=lambda x: x.stat().st_mtime, reverse=True):
+            try:
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if needle in (str(data.get("name", "")).lower(), str(data.get("pid", "")).lower(), p.stem.lower()):
+                    return data
+            except Exception:
+                continue
+    bridge_file = base / "bridge.json"
+    if bridge_file.is_file():
+        try:
+            return json.loads(bridge_file.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {}
+
+
 def load_config(explicit_path: str | None) -> dict[str, Any]:
+    if not explicit_path:
+        disc = load_discovery_config(os.environ.get("MCMCP_INSTANCE"))
+        if disc.get("authToken"):
+            return disc
     paths = [Path(explicit_path)] if explicit_path else discover_config_paths()
     existing = [p for p in paths if p.is_file()]
     if not existing:
@@ -103,7 +129,7 @@ def main() -> int:
     cfg = load_config(args.config)
     host = cfg.get("host") or cfg.get("bindHost") or "127.0.0.1"
     port = cfg.get("port", 25580)
-    url = args.url or os.environ.get("MCMCP_URL") or f"http://{host}:{port}/mcp"
+    url = args.url or os.environ.get("MCMCP_URL") or cfg.get("url") or f"http://{host}:{port}/mcp"
     token = args.token or os.environ.get("MCMCP_TOKEN") or cfg.get("authToken", "")
 
     session_id: str | None = None

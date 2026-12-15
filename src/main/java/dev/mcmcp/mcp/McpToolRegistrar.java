@@ -4,7 +4,10 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import dev.mcmcp.mcp.McpTool.Annotations;
+import dev.mcmcp.action.ActionRecorder;
 import dev.mcmcp.action.ActionSimulator;
+import dev.mcmcp.action.ScreenUiController;
+import dev.mcmcp.action.SessionController;
 import dev.mcmcp.config.McpConfig;
 import dev.mcmcp.core.EventWaiter;
 import dev.mcmcp.core.JsonUtil;
@@ -14,8 +17,10 @@ import dev.mcmcp.debug.LogCaptureAppender;
 import dev.mcmcp.debug.MetricsProfiler;
 import dev.mcmcp.debug.PacketInspector;
 import dev.mcmcp.debug.ReflectionInspector;
+import dev.mcmcp.debug.RegistryInspector;
 import dev.mcmcp.debug.SymbolResolver;
 import dev.mcmcp.debug.VisualOverlayRenderer;
+import dev.mcmcp.scan.BlockWatcher;
 import dev.mcmcp.scan.GuiInspector;
 import dev.mcmcp.scan.HudContextScanner;
 import dev.mcmcp.scan.WorldScanner;
@@ -46,6 +51,11 @@ public final class McpToolRegistrar {
             ReflectionInspector reflection,
             VisualOverlayRenderer overlay,
             ActionSimulator actionSimulator,
+            ScreenUiController screenUiController,
+            BlockWatcher blockWatcher,
+            RegistryInspector registryInspector,
+            SessionController sessionController,
+            ActionRecorder actionRecorder,
             ScriptEngineService scriptEngine,
             AtomicInteger activeScripts
     ) {
@@ -407,17 +417,25 @@ public final class McpToolRegistrar {
 
         server.registerTool(new McpTool(
                 "query_logs",
-                "Query live captured Log4j2 client logs (all mods & Minecraft) with level, logger, regex, incremental sinceId, or errors-only filtering.",
+                "Query live captured Log4j2 client logs (symbolized loggers, level/logger/regex/sinceId/errorsOnly filtering) OR read newest crash reports (source='crash_reports').",
                 schema(
+                        entry("source", JsonUtil.enumProp("Log source (default: live)", "live", "crash_reports")),
                         entry("minLevel", JsonUtil.enumProp("Minimum log level (default: INFO)", "TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL")),
-                        entry("logger", JsonUtil.prop("string", "Substring filter on logger name")),
+                        entry("logger", JsonUtil.prop("string", "Substring filter on logger name (Intermediary or Mojang)")),
                         entry("regex", JsonUtil.prop("string", "Regex filter on log message/stacktrace")),
                         entry("sinceId", JsonUtil.prop("integer", "Return only entries with id > sinceId (default: 0)")),
-                        entry("limit", JsonUtil.prop("integer", "Maximum entries returned (default: 100, max: 500)")),
+                        entry("limit", JsonUtil.prop("integer", "Maximum entries/reports returned (default: 100 live, 3 crash_reports)")),
+                        entry("maxChars", JsonUtil.prop("integer", "Max chars per crash report (default: 4000, max: 16000)")),
                         entry("errorsOnly", JsonUtil.prop("boolean", "Only return WARN/ERROR/FATAL or entries with throwables (default: false)")),
-                        entry("clear", JsonUtil.prop("boolean", "Clear log buffer instead of querying (default: false)"))
+                        entry("clear", JsonUtil.prop("boolean", "Clear live log buffer instead of querying (default: false)"))
                 ),
                 args -> {
+                    if ("crash_reports".equalsIgnoreCase(JsonUtil.getString(args, "source", "live"))) {
+                        return logAppender.readCrashReports(
+                                JsonUtil.getInt(args, "limit", 3),
+                                JsonUtil.getInt(args, "maxChars", 4000)
+                        );
+                    }
                     if (JsonUtil.getBool(args, "clear", false)) {
                         logAppender.clear();
                         return JsonUtil.ok("Log capture buffer cleared.");
@@ -777,22 +795,108 @@ public final class McpToolRegistrar {
 
         server.registerTool(new McpTool(
                 "send_chat",
-                "Send a chat message or execute a /command from the local Minecraft client.",
+                "Send a chat message or /command to the server, OR display a local-only client message (localOnly=true) visible only to you without sending any server packet.",
                 JsonUtil.schema(
-                        mapOf(entry("message", JsonUtil.prop("string", "Chat message or /command (e.g. '/tp @s 0 100 0' or 'hello')"))),
+                        mapOf(
+                                entry("message", JsonUtil.prop("string", "Chat message, /command, or local status message")),
+                                entry("localOnly", JsonUtil.prop("boolean", "Display only locally on client HUD without sending to server (default: false)")),
+                                entry("overlay", JsonUtil.prop("boolean", "When localOnly=true, show on actionbar instead of chat (default: false)"))
+                        ),
                         "message"
                 ),
-                args -> actionSimulator.sendChat(JsonUtil.getString(args, "message", "")),
+                args -> actionSimulator.sendChat(
+                        JsonUtil.getString(args, "message", ""),
+                        JsonUtil.getBool(args, "localOnly", false),
+                        JsonUtil.getBool(args, "overlay", false)
+                ),
                 Annotations.WORLD_ACTION
         ));
 
         server.registerTool(new McpTool(
                 "capture_screenshot",
-                "Capture the live Minecraft client framebuffer as a PNG file (saved under config/mcmcp_screenshots) and optionally return base64.",
+                "Capture the live Minecraft client framebuffer as a PNG file (saved under screenshots/mcmcp), optionally returning base64 and/or numbered entity markers (marks=true).",
                 schema(
-                        entry("includeBase64", JsonUtil.prop("boolean", "Include base64-encoded PNG data in response (default: false)"))
+                        entry("includeBase64", JsonUtil.prop("boolean", "Include base64-encoded PNG data in response (default: false)")),
+                        entry("marks", JsonUtil.prop("boolean", "Overlay numbered markers (#1, #2...) on visible living entities and return their IDs/UUIDs (default: false)"))
                 ),
-                args -> actionSimulator.captureScreenshot(JsonUtil.getBool(args, "includeBase64", false))
+                args -> actionSimulator.captureScreenshot(
+                        JsonUtil.getBool(args, "includeBase64", false),
+                        JsonUtil.getBool(args, "marks", false)
+                )
+        ));
+
+        // 4b. Mod GUI Widgets, Tick Block Watcher, Registry Inspector, Session Control & Action Recorder (v1.4)
+        server.registerTool(new McpTool(
+                "screen_ui",
+                "Inspect and interact with non-container & mod Screen widgets (buttons, EditBoxes, sliders): inspect, click_widget (by index or text), set_text_field, or close_screen.",
+                schema(
+                        entry("action", JsonUtil.enumProp("UI action (default: inspect)", "inspect", "click_widget", "set_text_field", "close_screen")),
+                        entry("index", JsonUtil.prop("integer", "Widget index from screen_ui(action='inspect')")),
+                        entry("text", JsonUtil.prop("string", "Case-insensitive substring match on widget text/label")),
+                        entry("value", JsonUtil.prop("string", "Text value to write into EditBox for set_text_field")),
+                        entry("button", JsonUtil.prop("integer", "Mouse button for click_widget (default: 0)"))
+                ),
+                screenUiController::handle,
+                Annotations.WORLD_ACTION
+        ));
+
+        server.registerTool(new McpTool(
+                "watch_blocks",
+                "Watch a bounded 3D region (<=4096 blocks, <=10s) tick-by-tick and return exact block state changes (ideal for ghost blocks, server generators, and anti-cheat rollbacks).",
+                schema(
+                        entry("x", JsonUtil.prop("integer", "Center X (default: player X)")),
+                        entry("y", JsonUtil.prop("integer", "Center Y (default: player Y)")),
+                        entry("z", JsonUtil.prop("integer", "Center Z (default: player Z)")),
+                        entry("radius", JsonUtil.prop("integer", "Radius around center (0-7, default: 4)")),
+                        entry("x1", JsonUtil.prop("integer", "Optional box corner 1 X")),
+                        entry("y1", JsonUtil.prop("integer", "Optional box corner 1 Y")),
+                        entry("z1", JsonUtil.prop("integer", "Optional box corner 1 Z")),
+                        entry("x2", JsonUtil.prop("integer", "Optional box corner 2 X")),
+                        entry("y2", JsonUtil.prop("integer", "Optional box corner 2 Y")),
+                        entry("z2", JsonUtil.prop("integer", "Optional box corner 2 Z")),
+                        entry("durationMs", JsonUtil.prop("integer", "Watch duration in ms (100-10000, default: 3000)")),
+                        entry("maxEvents", JsonUtil.prop("integer", "Stop early after N block changes (1-500, default: 100)"))
+                ),
+                blockWatcher::watchBlocks,
+                Annotations.READ_ONLY
+        ));
+
+        server.registerTool(new McpTool(
+                "list_registry",
+                "Inspect Minecraft BuiltInRegistries (block, item, entity_type, mob_effect, sound_event, particle_type, menu, block_entity_type, fluid, attribute) by namespace and query.",
+                schema(
+                        entry("registry", JsonUtil.enumProp("Registry name or 'list' for counts (default: list)", "list", "block", "item", "entity_type", "mob_effect", "sound_event", "particle_type", "menu", "block_entity_type", "fluid", "attribute")),
+                        entry("namespace", JsonUtil.prop("string", "Optional namespace filter (e.g. 'minecraft' or mod id)")),
+                        entry("query", JsonUtil.prop("string", "Optional case-insensitive substring filter")),
+                        entry("limit", JsonUtil.prop("integer", "Max IDs returned (1-500, default: 100)"))
+                ),
+                registryInspector::listRegistry,
+                Annotations.READ_ONLY
+        ));
+
+        server.registerTool(new McpTool(
+                "session_control",
+                "Inspect multi-instance discovery bridges (~/.mcmcp/bridges), list saved worlds/servers, join/rejoin a server or world, or disconnect cleanly.",
+                schema(
+                        entry("action", JsonUtil.enumProp("Session action (default: status)", "status", "list_worlds", "join_world", "disconnect")),
+                        entry("serverIp", JsonUtil.prop("string", "Multiplayer server IP:port for join_world (e.g. cf.akumamc.net)")),
+                        entry("serverName", JsonUtil.prop("string", "Optional display name for multiplayer server")),
+                        entry("worldName", JsonUtil.prop("string", "Singleplayer save folder name for join_world"))
+                ),
+                sessionController::handle,
+                Annotations.WORLD_ACTION
+        ));
+
+        server.registerTool(new McpTool(
+                "record_actions",
+                "Record player actions (screen changes, hotbar slots, waypoints, chat replies) and export a runnable JSON E2E test spec under config/mcmcp_tests/.",
+                schema(
+                        entry("action", JsonUtil.enumProp("Recorder action (default: status)", "start", "stop", "status", "export_e2e")),
+                        entry("name", JsonUtil.prop("string", "Recording / test spec name (default: recorded_flow)")),
+                        entry("export", JsonUtil.prop("boolean", "Auto-export E2E JSON spec on stop (default: true)"))
+                ),
+                actionRecorder::handle,
+                Annotations.READ_ONLY
         ));
 
         // 5. Sandboxed Live JS Scripting
@@ -849,7 +953,11 @@ public final class McpToolRegistrar {
                             yield JsonUtil.ok("Stopped all persistent background scripts.");
                         }
                         case "logs" -> scriptEngine.getPersistentScriptLogs(JsonUtil.getString(args, "id", ""));
-                        default -> scriptEngine.listPersistentScripts();
+                        case "list", "" -> scriptEngine.listPersistentScripts();
+                        default -> JsonUtil.error(
+                                "Unknown manage_scripts action: '" + action + "'.",
+                                "Valid actions: register, list, stop, stop_all, logs."
+                        );
                     };
                 },
                 Annotations.SCRIPT_ACTION

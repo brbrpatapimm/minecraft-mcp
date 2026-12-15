@@ -2,6 +2,20 @@
 
 All notable changes to **Minecraft Universal MCP (Fabric 1.21.11)** are documented in this file.
 
+## [1.4.0] - 2026-12-15
+
+### Full Mod UI Control, Session Orchestration, Tick Block Watcher, Registries & E2E Runner
+- **Non-Container & Mod Screen Controller (`screen_ui`)**: Inspect live widgets (buttons, EditBoxes, sliders) on any vanilla or mod `Screen`, click by index or text with `before -> after` receipts, edit text fields, or close screens cleanly.
+- **Session & Multi-Instance Control (`session_control`)**: List singleplayer saves and multiplayer servers, join/switch worlds or servers, disconnect safely via `mc.level.disconnect(...)` + saving/progress screens, and auto-discover live local client instances (`~/.mcmcp/bridges/*.json`) with automatic stale-PID pruning.
+- **Tick-Level Block Watcher (`watch_blocks`)**: Observe bounded 3D regions (`<= 4,096` blocks, `<= 10s`) tick-by-tick and return exact block state transitions for ghost-block and generator debugging.
+- **Registry Inspector (`list_registry`)**: Inspect counts and search IDs across 10 live Minecraft/modded registries (`block`, `item`, `entity_type`, `mob_effect`, `sound_event`, `particle_type`, `menu`, `block_entity_type`, `fluid`, `attribute`).
+- **Action Recorder & E2E Test Runner (`record_actions` + `scripts/mcp_e2e_runner.py`)**: Record live flows into runnable JSON specs and execute automated E2E specs with bridge auto-discovery and automatic failure screenshots.
+- **Enhanced Diagnostics & Local HUD Feedback**:
+  - `query_logs` now symbolizes Intermediary logger names and supports `source="crash_reports"` to read recent crash reports directly.
+  - `send_chat` supports `localOnly=true` (and `overlay=true` for actionbar) to render client-only feedback without sending server packets.
+  - `capture_screenshot` saves under `screenshots/mcmcp/` and supports `marks=true` numbered entity overlays.
+  - `manage_scripts` returns explicit error hints on unknown actions; `McpHttpServer` writes PID discovery bridges with automatic port fallback (`+0..+9`).
+
 ## [1.3.1] - 2026-12-15
 
 ### Hardening, Mixin Accessors, Race-Free Wait & Full 1.21.11 Symbolizer

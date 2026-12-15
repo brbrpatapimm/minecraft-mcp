@@ -49,4 +49,10 @@ public final class SafetyGuard {
     public void resume() {
         killSwitchActive.set(false);
     }
+
+    public void requireInputAllowed() {
+        if (killSwitchActive.get()) {
+            throw new IllegalStateException("Input blocked by kill switch.");
+        }
+    }
 }

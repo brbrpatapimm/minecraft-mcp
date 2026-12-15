@@ -26,6 +26,9 @@ public final class McpConfig {
     public boolean allowScripts = true;
     public boolean allowInputSimulation = true;
     public boolean allowReflection = true;
+    public boolean allowUiControl = true;
+    public boolean writeDiscoveryFile = true;
+    public String instanceName = "";
     public boolean showHudStatus = false;
     public int mainThreadTimeoutMs = 5000;
     public int scriptInstructionLimit = 2_000_000;

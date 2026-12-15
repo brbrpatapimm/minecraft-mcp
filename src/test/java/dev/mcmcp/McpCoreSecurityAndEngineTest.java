@@ -60,6 +60,7 @@ class McpCoreSecurityAndEngineTest {
         cfg.port = port;
         cfg.requireAuth = true;
         cfg.authToken = "test_secret_token_123";
+        cfg.writeDiscoveryFile = false;
 
         SafetyGuard guard = new SafetyGuard();
         McpHttpServer server = new McpHttpServer(cfg, guard);
@@ -140,7 +141,7 @@ class McpCoreSecurityAndEngineTest {
             assertTrue(initRes.headers().firstValue("Mcp-Session-Id").isPresent());
             JsonObject initJson = JsonParser.parseString(initRes.body()).getAsJsonObject();
             JsonObject initResult = initJson.getAsJsonObject("result");
-            assertEquals("1.3.1", initResult.getAsJsonObject("serverInfo").get("version").getAsString());
+            assertEquals("1.4.0", initResult.getAsJsonObject("serverInfo").get("version").getAsString());
             assertTrue(initResult.has("instructions") && initResult.get("instructions").getAsString().contains("get_snapshot"));
             assertTrue(initResult.get("instructions").getAsString().contains("minecraft://skills"));
             assertTrue(initResult.getAsJsonObject("capabilities").has("resources"));

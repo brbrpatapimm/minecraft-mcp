@@ -39,7 +39,8 @@ import java.util.regex.Pattern;
  * - Strips Minecraft legacy formatting codes (§x) and normalizes whitespace to save LLM tokens.
  */
 public final class HudContextScanner {
-    private static final Pattern LEGACY_FORMATTING = Pattern.compile("§[0-9a-fk-orxA-FK-ORX]");
+        // Strip both standard Minecraft (§0-9a-fk-orx) and non-standard Bukkit scoreboard dedup codes (§G..§Z)
+    private static final Pattern LEGACY_FORMATTING = Pattern.compile("§.");
     private static final int DEFAULT_CHAT_CAPACITY = 120;
 
     public record ChatEntry(long seq, long timestampMs, String type, String text) {

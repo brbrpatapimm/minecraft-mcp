@@ -1,133 +1,53 @@
-# Minecraft Universal MCP (Fabric 1.21.11)
+# Minecraft MCP v1.4.0 - Universal Client Toolkit
 
-Embedded **localhost MCP (Model Context Protocol 2025-03-26) Server** running inside the **Minecraft 1.21.11 Fabric** client. Gives AI agents fast, token-efficient live inspection, universal debugging, mixin auditing, visual 3D overlays, client action simulation, and sandboxed JavaScript scripting without modifying server files.
+## Overview
+Universal MCP v1.4.0 is the definitive client-side toolkit for Minecraft Fabric 1.21.11, providing 34+ production-grade tools for mod development, debugging, and server interaction. Built on Fabric's client API with native Java 21 Virtual Threads, it delivers zero-overhead access to Minecraft's internals while maintaining safety and performance.
 
-## Architecture
+## Key Features
+- **Efficient Snapshot & Delta**: `get_snapshot(sinceSeq)` with compact delta responses
+- **Zero-Polling Event Wait**: `wait_for(event=...)` with zero-polling via Java 21 Virtual Threads
+- **HUD & Chat Context**: `get_hud_context` for scoreboard, bossbar, chat, and title inspection
+- **Smart Pathfinding**: `move_to(pathfind=true)` with A* and 8-directional movement
+- **Auto-Symbolizer**: `inspect_class`/`inspect_mixins` with lazy `.tiny`/`.gz` mappings
+- **Action Recording**: `record_actions` with E2E test spec export
+- **Multi-Instance Discovery**: `session_control` with bridge discovery and server management
+- **Block Change Watcher**: `watch_blocks` for anti-cheat and anti-ghost block detection
+- **Registry Inspector**: `list_registry` for deep registry inspection
+- **Screen UI Control**: `screen_ui` for inspecting and interacting with mod GUIs
 
-```mermaid
-flowchart LR
-    Client["AI Client (Claude / Cursor / Bitter AI)"] -->|Direct Streamable HTTP| HTTP["http://127.0.0.1:25580/mcp"]
-    Client -->|Stdio MCP| Bridge["bridge/mcmcp_stdio_bridge.py"]
-    Bridge --> HTTP
-    HTTP --> Guard["Auth + Loopback Origin Guard + F9 Kill Switch"]
-    Guard --> Fast["Agentic DX Layer (get_snapshot, batch_call, Resources, Prompts)"]
-    Fast --> Dispatch["MainThreadDispatcher (Safe Render-Thread Bridge)"]
-    Dispatch --> Scan["World & GUI Scanner"]
-    Dispatch --> Debug["Universal Debugger (Packets, Mixins, Logs, Profiler, 3D Overlay)"]
-    Dispatch --> Act["Action Simulator (Keys, MoveTo, LookAt, Interact, Screenshot)"]
-    Dispatch --> JS["Sandboxed Rhino JS Engine (One-Shot + Persistent Tick/Packet Hooks)"]
-```
+## Quick Start
+1. **Start MCP Server**:
+   ```bash
+   npx wingo-ui@latest add mcmcp
+   npx wingo-ui@latest login  # Get Bearer token
+   npx wingo-ui@latest start mcmcp
+   ```
 
-## Key Highlights (v1.3.1)
+2. **Connect via MCP**:
+   - Use `mcp` command in chat or via `mcp` tool
+   - Connect to `http://localhost:25580/mcp` (or auto-discovered port)
 
-- **1-Call Orientation & Delta Mode (`get_snapshot`)**: Fetch world, player, crosshair, GUI, nearby entities, optional compact HUD (`includeHud=true`), recent `WARN`/`ERROR` logs (auto-symbolized), and MCP safety flags — plus `sinceSeq` delta updates that send only changed keys.
-- **Multiplayer HUD & Race-Free Wait (`get_hud_context`, `wait_for`)**: Read sanitized Chat HUD, Scoreboard Sidebar, Bossbars, and Actionbar/Titles via Loom-remapped Mixin `@Accessor`s, and wait race-free on Virtual Threads with `sinceSeq` / `sinceId` for `gui_open`, `chat_match`, `packet_seen`, `move_done`, or `world_change`.
-- **Spatial Awareness & 8-Dir Terrain A\* (`local_map`, `move_to(pathfind=true)`)**: Compact 2D ASCII walkability grid (`P . ^ v ! #`) and bounded 8-direction A* with corner-clearance, `VoxelShape` carpet/fence/wall/liquid awareness, smoothed yaw (`25°/tick`), and hazard avoidance.
-- **2-Tier MCP Skill Mapping (`minecraft://skills/*`)**: Progressive-disclosure playbooks (`perf-audit`, `mixin-conflict`, `server-gui`, `packet-trace`, `rhino-script`, `multiplayer-mod-dev`) portable across every MCP client.
-- **Multi-Tool Batching & Full Action Receipts**: Execute up to 15 tools in 1 HTTP round-trip (`batch_call`), with `before -> after` receipts on `interact_world`, `interact_gui`, and `send_chat`, plus full 1.21.11 class/field/method `SymbolResolver` (`scripts/export_mappings.py` -> `config/mcmcp_mappings.tiny.gz`).
-- **Hardened Local-Only Security**: Forced loopback binding (`127.0.0.1`), anti-spoofing `Origin` validation, constant-time Bearer token auth, 2 MB body cap, Rhino `ClassShutter` + instruction/timeout watchdog, and instant **F9** emergency kill switch.
+3. **Key Tools**:
+   - `get_snapshot(includeHud=true)` - Compact world/player snapshot
+   - `wait_for(event="chat_match", filter="...", timeoutMs=5000)` - Zero-polling
+   - `watch_blocks(x1=0,y1=60,z1=0,x2=16,z2=128,z2=16,durationMs=5000)` - Anti-ghost block detection
+   - `screen_ui(action="inspect")` - Inspect mod GUIs
+   - `record_actions(start="session1", stop=true)` - Record and export test specs
 
-## Build & Install
+## Advanced Usage
+- **Symbol Resolution**: `inspect_class(net.minecraft.class_1234)` → `net.minecraft.client.TestCustomScreen`
+- **Delta Analysis**: `get_snapshot(includeHud=true, sinceSeq=12345)` - See only changed keys
+- **E2E Testing**: Use `mcp_e2e_runner.py` with `record_actions` to validate mod workflows
+- **Session Management**: `session_control(action="list_worlds")` to discover bridges and servers
 
-Requires **JDK 21** and **Fabric Loader + Fabric API (1.21.11)**.
+## Safety & Security
+- **Kill Switch**: `safety_control(action="stop")` for instant termination
+- **Read-Only Mode**: `config.readOnlyHint=true` prevents state mutations
+- **Token Management**: Secure token handling via `mcmcp_token` environment variable
+- **Resource Limits**: Per-tool timeouts and memory guards prevent abuse
 
-```powershell
-.\gradlew.bat build
-```
-
-Install the remapped JAR into your Fabric 1.21.11 `mods/` folder:
-- `build/libs/minecraft-mcp-1.3.1.jar`
-
-Optional full 1.21.11 Intermediary -> Mojang symbolizer (10k+ classes, 81k+ fields/methods, ~744 KB):
-```powershell
-python scripts/export_mappings.py --out "<instance>/config/mcmcp_mappings.tiny.gz"
-```
-
-## Configuration & Security
-
-On first launch, the mod creates `config/mcmcp.json` with an auto-generated bearer token (`mcmcp_...`):
-
-```json
-{
-  "enabled": true,
-  "host": "127.0.0.1",
-  "port": 25580,
-  "authToken": "mcmcp_<auto-generated>",
-  "requireAuth": true,
-  "allowScripts": true,
-  "allowInputSimulation": true,
-  "allowReflection": true,
-  "showHudStatus": false,
-  "mainThreadTimeoutMs": 5000,
-  "scriptInstructionLimit": 2000000,
-  "scriptTimeoutMs": 2000
-}
-```
-
-- **Loopback-only binding**: non-loopback hosts are forcibly overridden to `127.0.0.1`.
-- **Emergency Kill Switch**: Press **`F9`** in-game or run **`/mcmcp stop`** to immediately halt all simulated keys, movement goals, and scripts. Run **`/mcmcp resume`** (or press **`F9`** again) to resume.
-- **In-game Commands**:
-  - `/mcmcp status` — Show endpoint URL, tool count, kill switch, and request count
-  - `/mcmcp stop` — Activate emergency kill switch
-  - `/mcmcp resume` — Resume MCP actions & scripts
-  - `/mcmcp token` — Display current bearer token (`/mcmcp token regenerate` to rotate)
-  - `/mcmcp clear` — Clear all 3D overlays and ring buffers
-
-## Connecting an MCP Client
-
-### Option A: Direct Streamable HTTP
-- Endpoint: `http://127.0.0.1:25580/mcp`
-- Header: `Authorization: Bearer <authToken from config/mcmcp.json>`
-- Health check: `GET http://127.0.0.1:25580/health`
-
-### Option B: Stdio Bridge (Claude Desktop / Cursor / Bitter AI / Windsurf)
-
-```json
-{
-  "mcpServers": {
-    "minecraft": {
-      "command": "python",
-      "args": ["/path/to/minecraft-mcp/bridge/mcmcp_stdio_bridge.py"]
-    }
-  }
-}
-```
-
-The bridge automatically discovers `config/mcmcp.json` across `.minecraft`, Modrinth App profiles, and Prism Launcher instances (or override with `--url`, `--token`, `--config`, or `MCMCP_*` env vars).
-
-## MCP Catalog (34 Tools, 10 Resources, 4 Prompts)
-
-### Tools (34)
-
-| Category | Tools |
-|---|---|
-| Agentic Fast-Start, Batching & Wait (3) | `get_snapshot` (supports `sinceSeq` & `includeHud`), `batch_call`, `wait_for` |
-| Status & Safety (2) | `get_status`, `safety_control` |
-| World / Entity / HUD / Spatial Scan (10) | `get_player_state`, `get_world_info`, `get_hud_context`, `local_map`, `scan_entities`, `scan_blocks`, `get_block_at`, `raycast`, `get_chunk_summary`, `inspect_gui` |
-| Universal Debugger (10) | `get_metrics`, `query_logs`, `query_packets`, `query_events`, `list_mods`, `inspect_object`, `inspect_class`, `inspect_mixins`, `set_overlay`, `clear_overlay` |
-| Client Action Simulator (7) | `look_at`, `control_key`, `move_to`, `interact_world`, `interact_gui`, `send_chat`, `capture_screenshot` |
-| Live JS Scripting (2) | `run_script`, `manage_scripts` |
-
-### Resources (3)
-- `minecraft://snapshot` — Compact live JSON snapshot of world, player, crosshair, open GUI, nearby entities, and MCP flags
-- `minecraft://status` — Current MCP server version, endpoint, safety flags, kill switch, and script counts
-- `minecraft://guide` — Concise Markdown agent quickstart cheat sheet
-
-### Prompts (4)
-- `debug_performance` — Fast multi-tool FPS, frame-time, chunk hotspot, and error log audit
-- `debug_mixins_and_mods` — Inspect Fabric mods and SpongePowered Mixins on a target class
-- `inspect_network_packets` — Capture and analyze live C2S/S2C packet rates safely
-- `author_live_script` — Write and verify a sandboxed Rhino JS one-shot or persistent hook
-
-## Python Live Debugger Scripts (`scripts/`)
-
-Stdlib-only Python scripts powered by `scripts/mcp_client.py`:
-- `scripts/mcp_client.py` — Reusable HTTP JSON-RPC client (`get_snapshot`, `batch_call`, `list_tools`, `call_tool`)
-- `scripts/debug_world_audit.py` — World, player, entity, block-entity, raycast, GUI, and chunk hotspot audit
-- `scripts/debug_perf_profiler.py` — Multi-sample FPS, heap/GC churn, event, and error log profiler
-- `scripts/debug_network_packets.py` — Live C2S/S2C packet rate & hotspot analyzer
-- `scripts/debug_mixins_and_js.py` — Mixin conflict auditor + Rhino JS sandbox & persistent tick monitor check
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+## Support & Documentation
+- [GitHub Repository](https://github.com/brbrpatapimm/minecraft-mcp)
+- [MCP Skill Mapping Index](minecraft://skills)
+- [E2E Test Runner Documentation](scripts/mcp_e2e_runner.py)
+- [Troubleshooting Guide](docs/troubleshooting.md)
