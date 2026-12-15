@@ -18,12 +18,13 @@ flowchart LR
     Dispatch --> JS["Sandboxed Rhino JS Engine (One-Shot + Persistent Tick/Packet Hooks)"]
 ```
 
-## Key Highlights (v1.2.0)
+## Key Highlights (v1.3.0)
 
-- **1-Call Orientation (`get_snapshot`)**: Fetch world, dimension, weather, FPS, player state, crosshair target, active GUI, nearby entities, recent `WARN`/`ERROR` logs, and MCP safety flags in ~400 tokens.
-- **Multi-Tool Batching (`batch_call`)**: Run up to 15 tools sequentially in a single HTTP round-trip with per-call timing (`elapsedMs`) and optional `stopOnError`.
-- **Full MCP 2025-03-26 DX**: `initialize.instructions`, tool `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), 3 MCP Resources, 4 MCP Prompts, fuzzy tool typo suggestions (`Did you mean: ...`), and automatic error recovery `hint`s.
-- **Reflection Short Aliases**: `inspect_class` and `inspect_mixins` resolve `Minecraft`, `Gui`, `GameRenderer`, `LevelRenderer`, `ClientLevel`, `LocalPlayer`, `Connection`, `Screen`, `Entity`, and `Player` alongside Mojang/Yarn/Intermediary FQCNs.
+- **1-Call Orientation & Delta Mode (`get_snapshot`)**: Fetch world, player, crosshair, GUI, nearby entities, optional compact HUD (`includeHud=true`), recent `WARN`/`ERROR` logs (auto-symbolized), and MCP safety flags — plus `sinceSeq` delta updates that send only changed keys.
+- **Multiplayer HUD & Zero-Polling Wait (`get_hud_context`, `wait_for`)**: Read sanitized Chat HUD, Scoreboard Sidebar, Bossbars, and Actionbar/Titles without screenshots, and wait on Virtual Threads for `gui_open`, `chat_match`, `packet_seen`, `move_done`, or `world_change`.
+- **Spatial Awareness & Local A\* (`local_map`, `move_to(pathfind=true)`)**: Compact 2D ASCII walkability grid (`P . ^ v ! #`) and bounded 3D A* pathfinding with smoothed yaw rotation (`25°/tick`) and hazard avoidance.
+- **2-Tier MCP Skill Mapping (`minecraft://skills/*`)**: Progressive-disclosure playbooks (`perf-audit`, `mixin-conflict`, `server-gui`, `packet-trace`, `rhino-script`, `multiplayer-mod-dev`) portable across every MCP client.
+- **Multi-Tool Batching & Action Receipts**: Execute up to 15 tools in 1 HTTP round-trip (`batch_call`), with `before -> after` action receipts and `SymbolResolver` Intermediary ↔ Mojang translation.
 - **Hardened Local-Only Security**: Forced loopback binding (`127.0.0.1`), anti-spoofing `Origin` validation, constant-time Bearer token auth, 2 MB body cap, Rhino `ClassShutter` + instruction/timeout watchdog, and instant **F9** emergency kill switch.
 
 ## Build & Install
@@ -35,7 +36,7 @@ Requires **JDK 21** and **Fabric Loader + Fabric API (1.21.11)**.
 ```
 
 Install the remapped JAR into your Fabric 1.21.11 `mods/` folder:
-- `build/libs/minecraft-mcp-1.2.0.jar`
+- `build/libs/minecraft-mcp-1.3.0.jar`
 
 ## Configuration & Security
 
@@ -89,15 +90,15 @@ On first launch, the mod creates `config/mcmcp.json` with an auto-generated bear
 
 The bridge automatically discovers `config/mcmcp.json` across `.minecraft`, Modrinth App profiles, and Prism Launcher instances (or override with `--url`, `--token`, `--config`, or `MCMCP_*` env vars).
 
-## MCP Catalog (31 Tools, 3 Resources, 4 Prompts)
+## MCP Catalog (34 Tools, 10 Resources, 4 Prompts)
 
-### Tools (31)
+### Tools (34)
 
 | Category | Tools |
 |---|---|
-| Agentic Fast-Start & Batching (2) | `get_snapshot`, `batch_call` |
+| Agentic Fast-Start, Batching & Wait (3) | `get_snapshot` (supports `sinceSeq` & `includeHud`), `batch_call`, `wait_for` |
 | Status & Safety (2) | `get_status`, `safety_control` |
-| World / Entity / GUI Scan (8) | `get_player_state`, `get_world_info`, `scan_entities`, `scan_blocks`, `get_block_at`, `raycast`, `get_chunk_summary`, `inspect_gui` |
+| World / Entity / HUD / Spatial Scan (10) | `get_player_state`, `get_world_info`, `get_hud_context`, `local_map`, `scan_entities`, `scan_blocks`, `get_block_at`, `raycast`, `get_chunk_summary`, `inspect_gui` |
 | Universal Debugger (10) | `get_metrics`, `query_logs`, `query_packets`, `query_events`, `list_mods`, `inspect_object`, `inspect_class`, `inspect_mixins`, `set_overlay`, `clear_overlay` |
 | Client Action Simulator (7) | `look_at`, `control_key`, `move_to`, `interact_world`, `interact_gui`, `send_chat`, `capture_screenshot` |
 | Live JS Scripting (2) | `run_script`, `manage_scripts` |

@@ -6,6 +6,7 @@ import com.google.gson.JsonObject;
 import dev.mcmcp.mcp.McpTool.Annotations;
 import dev.mcmcp.action.ActionSimulator;
 import dev.mcmcp.config.McpConfig;
+import dev.mcmcp.core.EventWaiter;
 import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.SafetyGuard;
 import dev.mcmcp.debug.EventMonitor;
@@ -13,9 +14,12 @@ import dev.mcmcp.debug.LogCaptureAppender;
 import dev.mcmcp.debug.MetricsProfiler;
 import dev.mcmcp.debug.PacketInspector;
 import dev.mcmcp.debug.ReflectionInspector;
+import dev.mcmcp.debug.SymbolResolver;
 import dev.mcmcp.debug.VisualOverlayRenderer;
 import dev.mcmcp.scan.GuiInspector;
+import dev.mcmcp.scan.HudContextScanner;
 import dev.mcmcp.scan.WorldScanner;
+import net.minecraft.client.Minecraft;
 import dev.mcmcp.script.ScriptEngineService;
 import net.minecraft.SharedConstants;
 
@@ -32,10 +36,13 @@ public final class McpToolRegistrar {
             SafetyGuard safetyGuard,
             WorldScanner worldScanner,
             GuiInspector guiInspector,
+            HudContextScanner hudScanner,
+            EventWaiter eventWaiter,
             MetricsProfiler profiler,
             PacketInspector packetInspector,
             EventMonitor eventMonitor,
             LogCaptureAppender logAppender,
+            SymbolResolver symbolResolver,
             ReflectionInspector reflection,
             VisualOverlayRenderer overlay,
             ActionSimulator actionSimulator,
@@ -50,7 +57,9 @@ public final class McpToolRegistrar {
                         entry("nearbyRadius", JsonUtil.prop("number", "Radius in blocks for nearby entities (1-64, default: 16)")),
                         entry("maxEntities", JsonUtil.prop("integer", "Max closest entities to include (0-30, default: 8)")),
                         entry("includeInventory", JsonUtil.prop("boolean", "Include non-empty inventory slots (default: false)")),
-                        entry("includeRecentErrors", JsonUtil.prop("boolean", "Include up to 5 recent WARN/ERROR logs (default: true)"))
+                        entry("includeRecentErrors", JsonUtil.prop("boolean", "Include up to 5 recent WARN/ERROR logs (default: true)")),
+                        entry("includeHud", JsonUtil.prop("boolean", "Include compact scoreboard/bossbar/recent chat summary (default: false)")),
+                        entry("sinceSeq", JsonUtil.prop("integer", "Optional previous snapshot seq to return compact delta (changed keys only)"))
                 ),
                 args -> {
                     JsonObject snap = worldScanner.getCompactSnapshot(args);
@@ -61,13 +70,43 @@ public final class McpToolRegistrar {
                     mcp.addProperty("packetCaptureEnabled", packetInspector.isCaptureEnabled());
                     mcp.addProperty("allowInputSimulation", config.allowInputSimulation);
                     snap.add("mcp", mcp);
+                    if (JsonUtil.getBool(args, "includeHud", false) && hudScanner != null) {
+                        JsonObject hud = hudScanner.getHudContext(JsonUtil.schema(Map.of()));
+                        JsonObject compactHud = new JsonObject();
+                        if (hud.has("latestChatSeq")) compactHud.add("latestChatSeq", hud.get("latestChatSeq"));
+                        if (hud.has("scoreboard") && hud.getAsJsonObject("scoreboard").has("title")) {
+                            compactHud.add("scoreboard", hud.get("scoreboard"));
+                        }
+                        if (hud.has("bossbars") && !hud.getAsJsonArray("bossbars").isEmpty()) {
+                            compactHud.add("bossbars", hud.get("bossbars"));
+                        }
+                        if (hud.has("overlayAndTitles") && !hud.getAsJsonObject("overlayAndTitles").entrySet().isEmpty()) {
+                            compactHud.add("overlayAndTitles", hud.get("overlayAndTitles"));
+                        }
+                        compactHud.add("recentChat", hudScanner.getRecentChat(5, 0L, ""));
+                        snap.add("hud", compactHud);
+                    }
                     if (JsonUtil.getBool(args, "includeRecentErrors", true)) {
                         JsonObject errLogs = logAppender.query("WARN", "", "", 0L, 5, true);
                         if (errLogs.has("entries")) {
-                            snap.add("recentErrors", errLogs.get("entries"));
+                            JsonArray entries = errLogs.getAsJsonArray("entries");
+                            if (symbolResolver != null) {
+                                for (JsonElement e : entries) {
+                                    if (e.isJsonObject()) {
+                                        JsonObject lo = e.getAsJsonObject();
+                                        String logger = JsonUtil.getString(lo, "logger", "");
+                                        String annotated = symbolResolver.annotateLogger(logger);
+                                        if (!annotated.equals(logger)) {
+                                            lo.addProperty("logger", annotated);
+                                        }
+                                    }
+                                }
+                            }
+                            snap.add("recentErrors", entries);
                         }
                     }
-                    return snap;
+                    long sinceSeq = getLong(args, "sinceSeq", 0L);
+                    return worldScanner.applySnapshotDelta(snap, sinceSeq);
                 },
                 Annotations.READ_ONLY
         ));
@@ -611,7 +650,7 @@ public final class McpToolRegistrar {
 
         server.registerTool(new McpTool(
                 "move_to",
-                "Walk or sprint the client player toward world coordinates (x, y, z) using tick-based steering and optional auto-jump, or cancel active movement.",
+                "Walk or sprint the client player toward world coordinates (x, y, z) using smoothed tick steering, optional local A* pathfinding (pathfind=true), and auto-jump, or cancel active movement.",
                 schema(
                         entry("x", JsonUtil.prop("number", "Destination X coordinate")),
                         entry("y", JsonUtil.prop("number", "Destination Y coordinate")),
@@ -620,7 +659,8 @@ public final class McpToolRegistrar {
                         entry("maxTicks", JsonUtil.prop("integer", "Max ticks before timeout (default: 200)")),
                         entry("sprint", JsonUtil.prop("boolean", "Sprint while moving (default: false)")),
                         entry("autoJump", JsonUtil.prop("boolean", "Automatically jump when blocked horizontally (default: true)")),
-                        entry("cancel", JsonUtil.prop("boolean", "Cancel active movement goal (default: false)"))
+                        entry("cancel", JsonUtil.prop("boolean", "Cancel active movement goal (default: false)")),
+                        entry("pathfind", JsonUtil.prop("boolean", "Compute a local 3D A* waypoint path around walls/hazards within 32 blocks (default: false)"))
                 ),
                 args -> actionSimulator.moveTo(
                         JsonUtil.getDouble(args, "x", 0.0),
@@ -630,9 +670,53 @@ public final class McpToolRegistrar {
                         JsonUtil.getInt(args, "maxTicks", 200),
                         JsonUtil.getBool(args, "sprint", false),
                         JsonUtil.getBool(args, "autoJump", true),
-                        JsonUtil.getBool(args, "cancel", false)
+                        JsonUtil.getBool(args, "cancel", false),
+                        JsonUtil.getBool(args, "pathfind", false)
                 ),
                 Annotations.WORLD_ACTION
+        ));
+
+        // v1.3 High-Efficiency Multiplayer & Event-Driven Tools
+        server.registerTool(new McpTool(
+                "get_hud_context",
+                "Read structured multiplayer HUD text without screenshots: recent sanitized chat messages, scoreboard sidebar lines, active bossbars, and actionbar/title text.",
+                schema(
+                        entry("chatLimit", JsonUtil.prop("integer", "Max recent chat messages to return (0-120, default: 20)")),
+                        entry("sinceSeq", JsonUtil.prop("integer", "Only return chat entries with seq > sinceSeq (default: 0)")),
+                        entry("chatFilter", JsonUtil.prop("string", "Optional case-insensitive substring filter for chat")),
+                        entry("includeScoreboard", JsonUtil.prop("boolean", "Include sidebar scoreboard lines (default: true)")),
+                        entry("includeBossbars", JsonUtil.prop("boolean", "Include active bossbars (default: true)")),
+                        entry("includeTitles", JsonUtil.prop("boolean", "Include actionbar/title/subtitle text (default: true)"))
+                ),
+                args -> hudScanner.getHudContext(args),
+                Annotations.READ_ONLY
+        ));
+
+        server.registerTool(new McpTool(
+                "wait_for",
+                "Event-driven wait (zero LLM polling): blocks on virtual thread until gui_open, gui_close, chat_match, packet_seen, move_done, or world_change occurs (or timeout/kill-switch).",
+                JsonUtil.schema(
+                        mapOf(
+                                entry("event", JsonUtil.enumProp("Event to wait for", "gui_open", "gui_close", "chat_match", "packet_seen", "move_done", "world_change")),
+                                entry("filter", JsonUtil.prop("string", "Optional substring/regex filter (GUI title/class, chat text, or packet ID)")),
+                                entry("regex", JsonUtil.prop("boolean", "Treat filter as regex for chat_match (default: false)")),
+                                entry("direction", JsonUtil.enumProp("Optional packet direction for packet_seen", "S2C", "C2S")),
+                                entry("timeoutMs", JsonUtil.prop("integer", "Timeout in ms (100-15000, default: 5000)"))
+                        ),
+                        "event"
+                ),
+                args -> eventWaiter.waitFor(args),
+                Annotations.READ_ONLY
+        ));
+
+        server.registerTool(new McpTool(
+                "local_map",
+                "Generate a compact 2D ASCII walkability map around the player's feet (P=player .=walkable ^=stepUp v=drop !=hazard #=blocked) for fast spatial awareness without screenshots.",
+                schema(
+                        entry("radius", JsonUtil.prop("integer", "Map radius in blocks (3-16, default: 7 for 15x15 grid)"))
+                ),
+                args -> worldScanner.getLocalMap(args),
+                Annotations.READ_ONLY
         ));
 
         server.registerTool(new McpTool(
@@ -769,7 +853,8 @@ public final class McpToolRegistrar {
                 Annotations.SCRIPT_ACTION
         ));
 
-        // 6. MCP Resources & Prompts for Instant Agent Orientation
+        // 6. MCP Resources, Skill Mapping (2-Tier) & Prompts for Instant Agent Orientation
+        McpSkillRegistry.registerAll(server);
         server.registerResource(new McpHttpServer.McpResource(
                 "minecraft://snapshot",
                 "Live Game Snapshot",

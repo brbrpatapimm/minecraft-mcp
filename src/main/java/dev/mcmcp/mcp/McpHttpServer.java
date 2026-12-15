@@ -37,7 +37,7 @@ public final class McpHttpServer {
     private static final Logger LOGGER = LoggerFactory.getLogger("mcmcp");
     private static final String PROTOCOL_VERSION = "2025-03-26";
     private static final String SERVER_NAME = "minecraft-universal-mcp";
-    private static final String SERVER_VERSION = "1.2.0";
+    private static final String SERVER_VERSION = "1.3.0";
     public static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
     private static final int MAX_SESSIONS = 128;
     private static final long SESSION_TTL_MS = 3_600_000L;
@@ -351,11 +351,12 @@ public final class McpHttpServer {
                 serverInfo.addProperty("version", SERVER_VERSION);
                 result.add("serverInfo", serverInfo);
                 result.addProperty("instructions",
-                        "Universal Minecraft 1.21.11 Fabric Client MCP v1.2. " +
-                        "FAST START: Call get_snapshot first for 1-call compact state (world, player, crosshair, GUI, nearby entities, recent errors, MCP flags). " +
-                        "EFFICIENCY: Use batch_call to execute up to 15 tools in 1 round-trip. get_world_info omits onlinePlayers by default (pass includePlayers=true if needed); get_player_state omits raw item components by default (pass includeRawComponents=true if needed). " +
-                        "REFLECTION: inspect_class and inspect_mixins accept short aliases (Minecraft, Gui, GameRenderer, LevelRenderer, ClientLevel, LocalPlayer, Connection, Screen) plus Mojang/Yarn/Intermediary names. " +
-                        "SAFETY: Tools with readOnlyHint=true are side-effect free. Press F9 or call safety_control(action='stop') for instant kill switch.");
+                        "Universal Minecraft 1.21.11 Fabric Client MCP v1.3. " +
+                        "FAST START: Call get_snapshot first (supports sinceSeq delta mode & includeHud=true). " +
+                        "EFFICIENCY: Use batch_call (max 15 tools/RTT), wait_for (zero-polling gui_open/chat_match/packet_seen/move_done/world_change), get_hud_context (chat/scoreboard/bossbars/titles without screenshots), local_map (2D walkability), and move_to(pathfind=true) for A* navigation. " +
+                        "REFLECTION: inspect_class & inspect_mixins accept short aliases (Minecraft, Gui, GameRenderer, LevelRenderer, ClientLevel, LocalPlayer, Connection, Screen) and auto-symbolize Intermediary names. " +
+                        McpSkillRegistry.COMPACT_SKILL_INDEX + " " +
+                        "SAFETY: readOnlyHint=true tools never mutate state. Press F9 or safety_control(action='stop') for instant kill switch.");
 
                 yield new RpcOutcome(jsonRpcResult(id, result), newSessionId);
             }

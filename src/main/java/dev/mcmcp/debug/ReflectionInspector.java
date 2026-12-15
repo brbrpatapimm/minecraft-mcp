@@ -36,10 +36,20 @@ public final class ReflectionInspector {
 
     private final McpConfig config;
     private final MainThreadDispatcher dispatcher;
+    private final SymbolResolver symbolResolver;
 
     public ReflectionInspector(McpConfig config, MainThreadDispatcher dispatcher) {
+        this(config, dispatcher, new SymbolResolver());
+    }
+
+    public ReflectionInspector(McpConfig config, MainThreadDispatcher dispatcher, SymbolResolver symbolResolver) {
         this.config = config;
         this.dispatcher = dispatcher;
+        this.symbolResolver = symbolResolver != null ? symbolResolver : new SymbolResolver();
+    }
+
+    public SymbolResolver getSymbolResolver() {
+        return symbolResolver;
     }
 
     public JsonObject listMods(String filter) {
@@ -123,6 +133,10 @@ public final class ReflectionInspector {
             Class<?> cls = loadClass(className);
             JsonObject res = new JsonObject();
             res.addProperty("className", cls.getName());
+            String readableCls = symbolResolver.toReadable(cls.getName());
+            if (readableCls != null && !readableCls.equals(cls.getName())) {
+                res.addProperty("readableClassName", readableCls);
+            }
             res.addProperty("modifiers", Modifier.toString(cls.getModifiers()));
             res.addProperty("superClass", cls.getSuperclass() != null ? cls.getSuperclass().getName() : null);
 
@@ -532,6 +546,10 @@ public final class ReflectionInspector {
             res.addProperty("ok", true);
             res.addProperty("requestedClass", requestedName);
             res.addProperty("targetClass", dotName);
+            String readableTarget = symbolResolver.toReadable(dotName);
+            if (readableTarget != null && !readableTarget.equals(dotName)) {
+                res.addProperty("readableClassName", readableTarget);
+            }
             res.addProperty("internalName", internalName);
 
             JsonArray configuredMixins = new JsonArray();

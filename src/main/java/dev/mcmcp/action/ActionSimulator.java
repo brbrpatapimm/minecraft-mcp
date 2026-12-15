@@ -7,6 +7,8 @@ import dev.mcmcp.config.McpConfig;
 import dev.mcmcp.core.MainThreadDispatcher;
 import dev.mcmcp.core.SafetyGuard;
 import dev.mcmcp.mixin.MinecraftMixin;
+import dev.mcmcp.scan.HudContextScanner;
+import dev.mcmcp.scan.WorldScanner;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.client.KeyMapping;
@@ -33,7 +35,9 @@ import net.minecraft.world.phys.Vec3;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -45,13 +49,27 @@ public final class ActionSimulator {
     private static final ConcurrentHashMap<String, AtomicInteger> VIRTUAL_HELD_KEYS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, AtomicInteger> VIRTUAL_CLICKS = new ConcurrentHashMap<>();
 
-    private record MoveGoal(double x, double y, double z, double tolerance, int remainingTicks, boolean sprint, boolean autoJump) {}
+    private static final float MAX_YAW_TURN_PER_TICK = 25.0f;
+
+    private record MoveGoal(
+            double x, double y, double z,
+            double tolerance, int remainingTicks,
+            boolean sprint, boolean autoJump,
+            List<LocalPathfinder.NodePos> waypoints,
+            int waypointIndex
+    ) {}
 
     private final McpConfig config;
     private final MainThreadDispatcher dispatcher;
     private final SafetyGuard safetyGuard;
     private volatile MoveGoal activeMoveGoal = null;
     private volatile String lastMoveStatus = "idle";
+
+    public static float stepAngleToward(float currentDeg, float targetDeg, float maxStepDeg) {
+        float delta = Mth.wrapDegrees(targetDeg - currentDeg);
+        if (Math.abs(delta) <= maxStepDeg) return currentDeg + delta;
+        return currentDeg + Math.copySign(maxStepDeg, delta);
+    }
 
     public ActionSimulator(McpConfig config, MainThreadDispatcher dispatcher, SafetyGuard safetyGuard) {
         this.config = config;
@@ -122,11 +140,26 @@ public final class ActionSimulator {
             stopMoveGoal("aborted_no_player");
             return;
         }
-        double dx = goal.x() - player.getX();
-        double dz = goal.z() - player.getZ();
-        double horizDist = Math.hypot(dx, dz);
+        int wpIdx = goal.waypointIndex();
+        List<LocalPathfinder.NodePos> wps = goal.waypoints();
+        double targetX = goal.x();
+        double targetY = goal.y();
+        double targetZ = goal.z();
+        if (wps != null && wpIdx < wps.size()) {
+            LocalPathfinder.NodePos wp = wps.get(wpIdx);
+            double wdx = (wp.x() + 0.5) - player.getX();
+            double wdz = (wp.z() + 0.5) - player.getZ();
+            if (Math.hypot(wdx, wdz) <= 0.75 && wpIdx < wps.size() - 1) {
+                wpIdx++;
+                wp = wps.get(wpIdx);
+            }
+            targetX = wp.x() + 0.5;
+            targetY = wp.y();
+            targetZ = wp.z() + 0.5;
+        }
 
-        if (horizDist <= goal.tolerance()) {
+        double finalDist = Math.hypot(goal.x() - player.getX(), goal.z() - player.getZ());
+        if (finalDist <= goal.tolerance() && (wps == null || wpIdx >= wps.size() - 1)) {
             stopMoveGoal("arrived");
             return;
         }
@@ -135,15 +168,19 @@ public final class ActionSimulator {
             return;
         }
 
-        float targetYaw = (float) (Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
-        player.setYRot(targetYaw);
-        player.setYHeadRot(targetYaw);
+        double dx = targetX - player.getX();
+        double dz = targetZ - player.getZ();
+        float desiredYaw = (float) (Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
+        float smoothYaw = stepAngleToward(player.getYRot(), desiredYaw, MAX_YAW_TURN_PER_TICK);
+        player.setYRot(smoothYaw);
+        player.setYHeadRot(smoothYaw);
 
         VIRTUAL_HELD_KEYS.put("key.forward", new AtomicInteger(2));
         if (goal.sprint()) {
             VIRTUAL_HELD_KEYS.put("key.sprint", new AtomicInteger(2));
         }
-        if (goal.autoJump() && player.horizontalCollision && player.onGround()) {
+        boolean needStepUp = targetY > player.getY() + 0.45;
+        if (goal.autoJump() && (player.horizontalCollision || needStepUp) && player.onGround()) {
             VIRTUAL_HELD_KEYS.put("key.jump", new AtomicInteger(2));
         }
 
@@ -152,7 +189,9 @@ public final class ActionSimulator {
                 goal.tolerance(),
                 goal.remainingTicks() - 1,
                 goal.sprint(),
-                goal.autoJump()
+                goal.autoJump(),
+                wps,
+                wpIdx
         );
     }
 
@@ -271,6 +310,10 @@ public final class ActionSimulator {
     }
 
     public JsonObject moveTo(double x, double y, double z, double tolerance, int maxTicks, boolean sprint, boolean autoJump, boolean cancel) {
+        return moveTo(x, y, z, tolerance, maxTicks, sprint, autoJump, cancel, false);
+    }
+
+    public JsonObject moveTo(double x, double y, double z, double tolerance, int maxTicks, boolean sprint, boolean autoJump, boolean cancel, boolean pathfind) {
         assertAllowed();
         if (cancel) {
             stopMoveGoal("cancelled");
@@ -281,7 +324,26 @@ public final class ActionSimulator {
         }
         int safeTicks = Math.max(10, Math.min(maxTicks <= 0 ? 200 : maxTicks, 2400));
         double safeTol = Math.max(0.25, tolerance <= 0 ? 1.0 : tolerance);
-        activeMoveGoal = new MoveGoal(x, y, z, safeTol, safeTicks, sprint, autoJump);
+
+        List<LocalPathfinder.NodePos> waypoints = null;
+        LocalPathfinder.PathResult pathRes = null;
+        if (pathfind) {
+            pathRes = dispatcher.call(() -> {
+                Minecraft mc = Minecraft.getInstance();
+                if (mc.level == null || mc.player == null) {
+                    return new LocalPathfinder.PathResult(false, List.of(), 0, "not_in_world");
+                }
+                BlockPos startBp = mc.player.blockPosition();
+                LocalPathfinder.NodePos start = new LocalPathfinder.NodePos(startBp.getX(), startBp.getY(), startBp.getZ());
+                LocalPathfinder.NodePos goal = new LocalPathfinder.NodePos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
+                return LocalPathfinder.findPath(WorldScanner.createLevelGrid(mc.level), start, goal, 32, 2000);
+            });
+            if (pathRes.waypoints() != null && !pathRes.waypoints().isEmpty()) {
+                waypoints = new ArrayList<>(pathRes.waypoints());
+            }
+        }
+
+        activeMoveGoal = new MoveGoal(x, y, z, safeTol, safeTicks, sprint, autoJump, waypoints, 0);
         lastMoveStatus = "moving";
 
         JsonObject res = new JsonObject();
@@ -292,6 +354,13 @@ public final class ActionSimulator {
         res.addProperty("targetZ", z);
         res.addProperty("tolerance", safeTol);
         res.addProperty("maxTicks", safeTicks);
+        res.addProperty("pathfind", pathfind);
+        if (pathRes != null) {
+            res.addProperty("pathFound", pathRes.found());
+            res.addProperty("pathReason", pathRes.reason());
+            res.addProperty("waypointCount", pathRes.waypoints().size());
+            res.addProperty("expandedNodes", pathRes.expandedNodes());
+        }
         return res;
     }
 
@@ -308,6 +377,9 @@ public final class ActionSimulator {
             InteractionHand hand = "OFF_HAND".equalsIgnoreCase(handName) || "off".equalsIgnoreCase(handName)
                     ? InteractionHand.OFF_HAND
                     : InteractionHand.MAIN_HAND;
+            String beforeScreen = mc.screen != null ? mc.screen.getClass().getSimpleName() : "none";
+            String beforeTitle = mc.screen != null ? HudContextScanner.sanitizeText(mc.screen.getTitle().getString()) : "";
+            int beforeSlot = player.getInventory().getSelectedSlot();
 
             JsonObject res = new JsonObject();
             String act = action == null ? "" : action.toLowerCase(Locale.ROOT);
@@ -390,6 +462,15 @@ public final class ActionSimulator {
                 default -> throw new IllegalArgumentException(
                         "Unknown world action '" + action + "'. Use: select_hotbar, attack, interact_block, break_block_start, break_block_stop, interact_entity, use_item, start_use, pick_block");
             }
+            String afterScreen = mc.screen != null ? mc.screen.getClass().getSimpleName() : "none";
+            String afterTitle = mc.screen != null ? HudContextScanner.sanitizeText(mc.screen.getTitle().getString()) : "";
+            JsonObject receipt = new JsonObject();
+            receipt.addProperty("beforeScreen", beforeScreen);
+            receipt.addProperty("afterScreen", afterScreen);
+            receipt.addProperty("screenChanged", !beforeScreen.equals(afterScreen) || !beforeTitle.equals(afterTitle));
+            if (!afterTitle.isEmpty()) receipt.addProperty("afterTitle", afterTitle);
+            receipt.addProperty("slotChanged", beforeSlot != player.getInventory().getSelectedSlot());
+            res.add("receipt", receipt);
             return res;
         });
     }

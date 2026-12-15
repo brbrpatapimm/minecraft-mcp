@@ -2,6 +2,7 @@ package dev.mcmcp.scan;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import dev.mcmcp.action.LocalPathfinder;
 import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.MainThreadDispatcher;
 import net.minecraft.client.Minecraft;
@@ -28,7 +29,9 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.material.Fluids;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.phys.AABB;
@@ -41,14 +44,102 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 public final class WorldScanner {
+    private static final int SNAPSHOT_HISTORY_SIZE = 16;
     private final MainThreadDispatcher dispatcher;
+    private final AtomicLong snapshotSeq = new AtomicLong(0);
+    private final Map<Long, JsonObject> snapshotHistory = new LinkedHashMap<>();
 
     public WorldScanner(MainThreadDispatcher dispatcher) {
         this.dispatcher = dispatcher;
+    }
+
+    /**
+     * Assigns a monotonic seq to a full snapshot, caches it, and optionally returns a compact
+     * delta payload containing only top-level keys that changed since sinceSeq.
+     */
+    public JsonObject applySnapshotDelta(JsonObject fullSnapshot, long sinceSeq) {
+        long seq = snapshotSeq.incrementAndGet();
+        JsonObject baseline = null;
+        synchronized (snapshotHistory) {
+            if (sinceSeq > 0) {
+                baseline = snapshotHistory.get(sinceSeq);
+            }
+            snapshotHistory.put(seq, fullSnapshot.deepCopy());
+            while (snapshotHistory.size() > SNAPSHOT_HISTORY_SIZE) {
+                Long oldest = snapshotHistory.keySet().iterator().next();
+                snapshotHistory.remove(oldest);
+            }
+        }
+        if (baseline == null) {
+            fullSnapshot.addProperty("seq", seq);
+            fullSnapshot.addProperty("delta", false);
+            return fullSnapshot;
+        }
+        JsonObject deltaOut = new JsonObject();
+        deltaOut.addProperty("ok", true);
+        deltaOut.addProperty("seq", seq);
+        deltaOut.addProperty("sinceSeq", sinceSeq);
+        deltaOut.addProperty("delta", true);
+        JsonObject changed = new JsonObject();
+        JsonArray unchanged = new JsonArray();
+        for (var entry : fullSnapshot.entrySet()) {
+            String key = entry.getKey();
+            if ("ok".equals(key) || "seq".equals(key) || "delta".equals(key)) continue;
+            var curVal = entry.getValue();
+            var prevVal = baseline.get(key);
+            if (prevVal != null && prevVal.equals(curVal)) {
+                unchanged.add(key);
+            } else {
+                changed.add(key, curVal);
+            }
+        }
+        deltaOut.add("changed", changed);
+        deltaOut.add("unchangedKeys", unchanged);
+        return deltaOut;
+    }
+
+    public JsonObject getLocalMap(JsonObject args) {
+        int radius = Math.max(3, Math.min(JsonUtil.getInt(args, "radius", 7), 16));
+        return dispatcher.call(() -> {
+            Minecraft mc = Minecraft.getInstance();
+            ClientLevel level = mc.level;
+            LocalPlayer player = mc.player;
+            if (level == null || player == null) {
+                return JsonUtil.error("Not in a world (level or player is null).");
+            }
+            BlockPos p = player.blockPosition();
+            LocalPathfinder.GridAccess grid = createLevelGrid(level);
+            return LocalPathfinder.buildLocalMap(grid, p.getX(), p.getY(), p.getZ(), radius);
+        });
+    }
+
+    public static LocalPathfinder.GridAccess createLevelGrid(ClientLevel level) {
+        return new LocalPathfinder.GridAccess() {
+            @Override
+            public boolean isSolid(int x, int y, int z) {
+                BlockPos bp = new BlockPos(x, y, z);
+                BlockState bs = level.getBlockState(bp);
+                if (bs.isAir()) return false;
+                return !bs.getCollisionShape(level, bp).isEmpty();
+            }
+
+            @Override
+            public boolean isHazard(int x, int y, int z) {
+                BlockPos bp = new BlockPos(x, y, z);
+                BlockState bs = level.getBlockState(bp);
+                if (bs.getFluidState().is(Fluids.LAVA) || bs.getFluidState().is(Fluids.FLOWING_LAVA)) return true;
+                Block b = bs.getBlock();
+                return b == Blocks.FIRE || b == Blocks.SOUL_FIRE || b == Blocks.CACTUS
+                        || b == Blocks.MAGMA_BLOCK || b == Blocks.CAMPFIRE || b == Blocks.SOUL_CAMPFIRE
+                        || b == Blocks.SWEET_BERRY_BUSH || b == Blocks.WITHER_ROSE || b == Blocks.POWDER_SNOW;
+            }
+        };
     }
 
     public JsonObject scanEntities(JsonObject args) {

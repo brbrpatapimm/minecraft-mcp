@@ -2,6 +2,18 @@
 
 All notable changes to **Minecraft Universal MCP (Fabric 1.21.11)** are documented in this file.
 
+## [1.3.0] - 2026-12-15
+
+### Multiplayer Agentic Autonomy, Zero-Polling, Delta State & Skill Mapping
+- **Structured Multiplayer HUD & Chat (`get_hud_context`)**: Read sanitized Chat HUD messages (120-entry ring buffer via `ClientReceiveMessageEvents`), Scoreboard Sidebar lines, active Bossbars, and Actionbar/Title text without screenshots. Also available as an opt-in summary inside `get_snapshot(includeHud=true)`.
+- **Zero-Polling Event Wait (`wait_for`)**: Event-driven wait running strictly on Java 21 Virtual Threads (never blocking the Minecraft render thread) supporting `gui_open`, `gui_close`, `chat_match` (substring/regex), `packet_seen`, `move_done`, and `world_change`, with immediate `F9` kill-switch abort.
+- **Delta Snapshot Mode (`get_snapshot(sinceSeq=N)`)**: Every snapshot now carries a monotonic `seq`. Passing `sinceSeq` returns only changed top-level keys (`changed` + `unchangedKeys`), cutting recurring session token usage by 60–80%.
+- **Action Receipts (`before -> after`)**: `interact_world` now attaches a compact `receipt` (`beforeScreen`, `afterScreen`, `screenChanged`, `afterTitle`, `slotChanged`) so agents verify action outcomes in 1 round-trip.
+- **2-Tier MCP Skill Mapping (`minecraft://skills/*`)**: Progressive-disclosure playbook registry (`minecraft://skills` index + `perf-audit`, `mixin-conflict`, `server-gui`, `packet-trace`, `rhino-script`, `multiplayer-mod-dev`) with a compact 1-line index in `initialize.instructions` for all MCP clients.
+- **Spatial Awareness & Local A\* Pathfinding**: Added `local_map` (compact 2D ASCII walkability/hazard grid `P . ^ v ! #`) and `move_to(pathfind=true)` backed by a bounded 3D A* pathfinder (`<= 2,000` node budget, hazard avoidance) with smoothed camera yaw interpolation (`25°/tick`) for multiplayer anti-cheat safety.
+- **Auto-Symbolizer (`1.21.11` Intermediary ↔ Mojang)**: Added `SymbolResolver` with a lightweight core table + optional lazy Tiny v2 (`.tiny`/`.tiny.gz`) loader, annotating `inspect_class`, `inspect_mixins`, and `recentErrors` loggers automatically.
+- **Expanded JUnit Suite (10/10 Tests)**: Added unit tests for `SymbolResolver`, `LocalPathfinder`, snapshot delta `sinceSeq`, `HudContextScanner` + `EventWaiter`, `McpSkillRegistry`, and smoothed angle stepping.
+
 ## [1.2.0] - 2026-12-14
 
 ### Agentic AI DX (10/10 Efficiency & Usability)

@@ -1,0 +1,212 @@
+package dev.mcmcp.action;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.PriorityQueue;
+import java.util.Set;
+
+/**
+ * Lightweight bounded 3D A* local pathfinder & 2D walkability ASCII map generator.
+ * Pure Java with a GridAccess abstraction so it is 100% JUnit-testable without Minecraft JVM.
+ */
+public final class LocalPathfinder {
+    public static final int MAX_RADIUS = 36;
+    public static final int MAX_NODE_EXPANSIONS = 2000;
+
+    public interface GridAccess {
+        boolean isSolid(int x, int y, int z);
+        boolean isHazard(int x, int y, int z);
+    }
+
+    public record NodePos(int x, int y, int z) {}
+
+    public record PathResult(boolean found, List<NodePos> waypoints, int expandedNodes, String reason) {}
+
+    private LocalPathfinder() {}
+
+    public static boolean isStandable(GridAccess grid, int x, int y, int z) {
+        if (!grid.isSolid(x, y - 1, z)) return false;
+        if (grid.isHazard(x, y - 1, z)) return false;
+        if (grid.isSolid(x, y, z) || grid.isHazard(x, y, z)) return false;
+        if (grid.isSolid(x, y + 1, z) || grid.isHazard(x, y + 1, z)) return false;
+        return true;
+    }
+
+    public static PathResult findPath(GridAccess grid, NodePos start, NodePos goal, int maxRadius, int maxExpansions) {
+        int rad = Math.max(4, Math.min(maxRadius, MAX_RADIUS));
+        int budget = Math.max(100, Math.min(maxExpansions, MAX_NODE_EXPANSIONS));
+
+        if (Math.abs(goal.x() - start.x()) > rad || Math.abs(goal.z() - start.z()) > rad) {
+            return new PathResult(false, List.of(), 0, "Goal exceeds local A* radius (" + rad + " blocks)");
+        }
+
+        record OpenNode(NodePos pos, double f) {}
+
+        PriorityQueue<OpenNode> open = new PriorityQueue<>(Comparator.comparingDouble(OpenNode::f));
+        Map<NodePos, Double> gScore = new HashMap<>();
+        Map<NodePos, NodePos> cameFrom = new HashMap<>();
+        Set<NodePos> closed = new HashSet<>();
+
+        gScore.put(start, 0.0);
+        open.add(new OpenNode(start, heuristic(start, goal)));
+
+        int[][] dirs = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}};
+        int expanded = 0;
+        NodePos bestClosest = start;
+        double bestDistSq = distSq(start, goal);
+
+        while (!open.isEmpty() && expanded < budget) {
+            NodePos cur = open.poll().pos();
+            if (!closed.add(cur)) continue;
+            expanded++;
+
+            double curDistSq = distSq(cur, goal);
+            if (curDistSq < bestDistSq) {
+                bestDistSq = curDistSq;
+                bestClosest = cur;
+            }
+            if (curDistSq <= 1.5) {
+                return new PathResult(true, simplify(reconstruct(cameFrom, cur)), expanded, "ok");
+            }
+
+            double curG = gScore.getOrDefault(cur, Double.POSITIVE_INFINITY);
+            for (int[] d : dirs) {
+                int nx = cur.x() + d[0];
+                int nz = cur.z() + d[1];
+                if (Math.abs(nx - start.x()) > rad || Math.abs(nz - start.z()) > rad) continue;
+
+                // Try same level, step-up +1, drop-down -1 or -2
+                for (int dy : new int[]{0, 1, -1, -2}) {
+                    int ny = cur.y() + dy;
+                    if (!isStandable(grid, nx, ny, nz)) continue;
+                    // For step-up, ensure headroom above current position
+                    if (dy == 1 && grid.isSolid(cur.x(), cur.y() + 2, cur.z())) continue;
+                    // For drop-down, ensure landing column above target isn't blocked
+                    if (dy < 0 && grid.isSolid(nx, cur.y() + 1, nz)) continue;
+
+                    NodePos next = new NodePos(nx, ny, nz);
+                    if (closed.contains(next)) break;
+
+                    double stepCost = 1.0 + (dy == 1 ? 0.35 : (dy < 0 ? 0.2 * Math.abs(dy) : 0.0));
+                    double tentativeG = curG + stepCost;
+                    if (tentativeG < gScore.getOrDefault(next, Double.POSITIVE_INFINITY)) {
+                        cameFrom.put(next, cur);
+                        gScore.put(next, tentativeG);
+                        open.add(new OpenNode(next, tentativeG + heuristic(next, goal)));
+                    }
+                    break; // Use the highest valid standable Y for this column
+                }
+            }
+        }
+
+        if (!bestClosest.equals(start) && bestDistSq < distSq(start, goal)) {
+            return new PathResult(false, simplify(reconstruct(cameFrom, bestClosest)), expanded, "partial_closest_reached");
+        }
+        return new PathResult(false, List.of(), expanded, "no_path_within_budget");
+    }
+
+    /**
+     * Generates a compact 2D ASCII walkability map centered on (cx, cy, cz).
+     * Legend: P=player, .=walkable, ^=step-up(+1), v=drop(-1/-2), !=hazard, #=blocked.
+     */
+    public static JsonObject buildLocalMap(GridAccess grid, int cx, int cy, int cz, int radius) {
+        int r = Math.max(3, Math.min(radius, 16));
+        JsonArray rows = new JsonArray();
+        int walkableCount = 0;
+        int hazardCount = 0;
+        for (int dz = -r; dz <= r; dz++) {
+            StringBuilder sb = new StringBuilder(2 * r + 1);
+            for (int dx = -r; dx <= r; dx++) {
+                if (dx == 0 && dz == 0) {
+                    sb.append('P');
+                    walkableCount++;
+                    continue;
+                }
+                int x = cx + dx;
+                int z = cz + dz;
+                char ch;
+                if (grid.isHazard(x, cy, z) || grid.isHazard(x, cy - 1, z)) {
+                    ch = '!';
+                    hazardCount++;
+                } else if (isStandable(grid, x, cy, z)) {
+                    ch = '.';
+                    walkableCount++;
+                } else if (isStandable(grid, x, cy + 1, z)) {
+                    ch = '^';
+                    walkableCount++;
+                } else if (isStandable(grid, x, cy - 1, z) || isStandable(grid, x, cy - 2, z)) {
+                    ch = 'v';
+                    walkableCount++;
+                } else {
+                    ch = '#';
+                }
+                sb.append(ch);
+            }
+            rows.add(sb.toString());
+        }
+
+        JsonObject res = new JsonObject();
+        res.addProperty("ok", true);
+        res.addProperty("radius", r);
+        res.addProperty("centerX", cx);
+        res.addProperty("centerY", cy);
+        res.addProperty("centerZ", cz);
+        res.addProperty("orientation", "north=-Z (top), south=+Z (bottom), west=-X (left), east=+X (right)");
+        res.addProperty("legend", "P=player .=walkable ^=stepUp(+1) v=drop(-1/-2) !=hazard #=blocked");
+        res.addProperty("walkableCells", walkableCount);
+        res.addProperty("hazardCells", hazardCount);
+        res.add("grid", rows);
+        return res;
+    }
+
+    private static List<NodePos> reconstruct(Map<NodePos, NodePos> cameFrom, NodePos end) {
+        List<NodePos> path = new ArrayList<>();
+        NodePos cur = end;
+        while (cur != null) {
+            path.add(cur);
+            cur = cameFrom.get(cur);
+        }
+        Collections.reverse(path);
+        return path;
+    }
+
+    /**
+     * Compresses collinear horizontal segments into corner waypoints while preserving Y changes.
+     */
+    private static List<NodePos> simplify(List<NodePos> raw) {
+        if (raw.size() <= 2) return raw;
+        List<NodePos> out = new ArrayList<>();
+        out.add(raw.get(0));
+        for (int i = 1; i < raw.size() - 1; i++) {
+            NodePos prev = raw.get(i - 1);
+            NodePos cur = raw.get(i);
+            NodePos next = raw.get(i + 1);
+            int dx1 = cur.x() - prev.x(), dy1 = cur.y() - prev.y(), dz1 = cur.z() - prev.z();
+            int dx2 = next.x() - cur.x(), dy2 = next.y() - cur.y(), dz2 = next.z() - cur.z();
+            if (dx1 != dx2 || dy1 != dy2 || dz1 != dz2) {
+                out.add(cur);
+            }
+        }
+        out.add(raw.get(raw.size() - 1));
+        return out;
+    }
+
+    private static double heuristic(NodePos a, NodePos b) {
+        return Math.abs(a.x() - b.x()) + Math.abs(a.z() - b.z()) + Math.abs(a.y() - b.y()) * 1.25;
+    }
+
+    private static double distSq(NodePos a, NodePos b) {
+        double dx = a.x() - b.x();
+        double dy = a.y() - b.y();
+        double dz = a.z() - b.z();
+        return dx * dx + dy * dy + dz * dz;
+    }
+}

@@ -3,6 +3,7 @@ package dev.mcmcp;
 import com.mojang.blaze3d.platform.InputConstants;
 import dev.mcmcp.action.ActionSimulator;
 import dev.mcmcp.config.McpConfig;
+import dev.mcmcp.core.EventWaiter;
 import dev.mcmcp.core.MainThreadDispatcher;
 import dev.mcmcp.core.SafetyGuard;
 import dev.mcmcp.debug.EventMonitor;
@@ -10,10 +11,12 @@ import dev.mcmcp.debug.LogCaptureAppender;
 import dev.mcmcp.debug.MetricsProfiler;
 import dev.mcmcp.debug.PacketInspector;
 import dev.mcmcp.debug.ReflectionInspector;
+import dev.mcmcp.debug.SymbolResolver;
 import dev.mcmcp.debug.VisualOverlayRenderer;
 import dev.mcmcp.mcp.McpHttpServer;
 import dev.mcmcp.mcp.McpToolRegistrar;
 import dev.mcmcp.scan.GuiInspector;
+import dev.mcmcp.scan.HudContextScanner;
 import dev.mcmcp.scan.WorldScanner;
 import dev.mcmcp.script.ScriptEngineService;
 import net.fabricmc.api.ClientModInitializer;
@@ -50,13 +53,16 @@ public final class MinecraftMcpMod implements ClientModInitializer {
     private MainThreadDispatcher dispatcher;
     private WorldScanner worldScanner;
     private GuiInspector guiInspector;
+    private HudContextScanner hudScanner;
     private MetricsProfiler profiler;
     private PacketInspector packetInspector;
     private EventMonitor eventMonitor;
     private LogCaptureAppender logAppender;
+    private SymbolResolver symbolResolver;
     private ReflectionInspector reflection;
     private VisualOverlayRenderer overlay;
     private ActionSimulator actionSimulator;
+    private EventWaiter eventWaiter;
     private ScriptEngineService scriptEngine;
     private McpHttpServer mcpServer;
     private final AtomicInteger activeScripts = new AtomicInteger(0);
@@ -73,15 +79,18 @@ public final class MinecraftMcpMod implements ClientModInitializer {
 
         this.worldScanner = new WorldScanner(dispatcher);
         this.guiInspector = new GuiInspector(dispatcher);
+        this.hudScanner = new HudContextScanner(dispatcher);
         this.profiler = new MetricsProfiler(dispatcher);
         this.packetInspector = new PacketInspector(config.packetBufferSize, config.capturePacketFieldsByDefault);
         activePacketInspector = this.packetInspector;
 
         this.eventMonitor = new EventMonitor(config.eventBufferSize);
         this.logAppender = new LogCaptureAppender(config.logBufferSize);
-        this.reflection = new ReflectionInspector(config, dispatcher);
+        this.symbolResolver = new SymbolResolver();
+        this.reflection = new ReflectionInspector(config, dispatcher, symbolResolver);
         this.overlay = new VisualOverlayRenderer(config, safetyGuard, () -> activeScripts.get() + (scriptEngine != null ? scriptEngine.getPersistentScriptCount() : 0));
         this.actionSimulator = new ActionSimulator(config, dispatcher, safetyGuard);
+        this.eventWaiter = new EventWaiter(dispatcher, safetyGuard, hudScanner, packetInspector, actionSimulator);
         this.scriptEngine = new ScriptEngineService(
                 config,
                 dispatcher,
@@ -99,6 +108,7 @@ public final class MinecraftMcpMod implements ClientModInitializer {
         // Attach capture & rendering hooks
         logAppender.attach();
         eventMonitor.registerFabricHooks();
+        hudScanner.registerFabricHooks();
         overlay.register();
         actionSimulator.registerHooks();
         scriptEngine.registerHooks();
@@ -157,10 +167,13 @@ public final class MinecraftMcpMod implements ClientModInitializer {
                 safetyGuard,
                 worldScanner,
                 guiInspector,
+                hudScanner,
+                eventWaiter,
                 profiler,
                 packetInspector,
                 eventMonitor,
                 logAppender,
+                symbolResolver,
                 reflection,
                 overlay,
                 actionSimulator,
