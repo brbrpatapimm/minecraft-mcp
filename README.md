@@ -1,93 +1,41 @@
-# Minecraft Universal MCP (Fabric 1.21.11)
+# Minecraft Universal MCP
 
-Embedded **localhost MCP (Model Context Protocol 2025-03-26) Server** running inside the **Minecraft 1.21.11 Fabric** client. Gives AI agents fast, token-efficient live inspection, universal debugging, mod UI/session control, tick-level block watching, registry inspection, visual 3D overlays, action recording/E2E testing, and sandboxed JavaScript scripting without modifying server files.
+[![Release](https://img.shields.io/github/v/release/brbrpatapimm/minecraft-mcp?label=release)](https://github.com/brbrpatapimm/minecraft-mcp/releases/latest)
+[![Minecraft](https://img.shields.io/badge/Minecraft-1.21.11-52a535)](https://fabricmc.net/)
+[![Fabric](https://img.shields.io/badge/Loader-Fabric%20%E2%89%A50.18.0-dbd0b4)](https://fabricmc.net/)
+[![Java](https://img.shields.io/badge/Java-21-f89820)](https://adoptium.net/)
+[![MCP](https://img.shields.io/badge/MCP-2025--03--26-0969da)](https://modelcontextprotocol.io/)
+[![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-## Architecture
+Embedded **localhost Model Context Protocol (`2025-03-26`) server** inside the **Minecraft 1.21.11 Fabric** client. Gives AI agents low-latency inspection, universal debugging, mod UI/session control, tick-level block watching, E2E testing, and sandboxed Rhino JS scripting — zero server modifications required.
 
-```mermaid
-flowchart LR
-    Client["AI Client (Claude / Cursor / Bitter AI)"] -->|Direct Streamable HTTP| HTTP["http://127.0.0.1:25580/mcp (+0..+9 fallback)"]
-    Client -->|Stdio MCP| Bridge["bridge/mcmcp_stdio_bridge.py"]
-    Bridge -->|Auto-discovery ~/.mcmcp/bridge.json| HTTP
-    HTTP --> Guard["Auth + Loopback Origin Guard + F9 Kill Switch"]
-    Guard --> Fast["Agentic DX Layer (get_snapshot, batch_call, wait_for, Resources, Prompts)"]
-    Fast --> Dispatch["MainThreadDispatcher (Safe Render-Thread Bridge)"]
-    Dispatch --> Scan["World, HUD, GUI & Tick Block Watcher"]
-    Dispatch --> Debug["Universal Debugger (Packets, Mixins, Logs/Crashes, Registries, Profiler, 3D Overlay)"]
-    Dispatch --> Act["Action, Screen UI, Session & Recorder Controllers"]
-    Dispatch --> JS["Sandboxed Rhino JS Engine (One-Shot + Persistent Tick/Packet Hooks)"]
-```
+## Capabilities
 
-## Key Highlights (v1.4.0)
+- **Token-Efficient State & Wait**: `get_snapshot` supports `sinceSeq` deltas + `includeHud=true`; `batch_call` executes up to 15 calls/RTT; `wait_for` blocks race-free on Java 21 Virtual Threads (`sinceSeq`/`sinceId`).
+- **Multiplayer HUD & Diagnostics**: Loom-remapped Mixin `@Accessor` HUD reads (chat, scoreboard, bossbars, actionbar/titles), C2S/S2C packet & event ring buffers, Log4j2 + `crash_reports` queries, Intermediary -> Mojang symbolization, 10 live registries, and 3D world overlays.
+- **Mod Screen, Session & Navigation**: Inspect/click/edit widgets on vanilla & modded `Screen`s (`screen_ui`), switch singleplayer/multiplayer sessions (`session_control`), bounded 8-dir `VoxelShape` A* (`move_to`), 2D ASCII walkability maps (`local_map`), and entity-marked screenshots (`capture_screenshot(marks=true)`).
+- **Tick Block Watch & E2E Testing**: Per-tick 3D block-state diffing (`watch_blocks`, `<= 4,096` blocks / `<= 10s`), live action recording (`record_actions` -> `config/mcmcp_tests/*.json`), and stdlib E2E runner with failure screenshots (`scripts/mcp_e2e_runner.py`).
+- **Sandboxed Rhino 1.8.0 JS**: One-shot evaluation and persistent tick/packet hooks behind `ClassShutter`, instruction quota (`2,000,000`), and timeout (`2,000 ms`).
+- **Multi-Instance Auto-Discovery**: Writes `~/.mcmcp/bridge.json` + `~/.mcmcp/bridges/<pid>.json` with automatic port fallback (`25580..25589`) and dead-PID pruning.
 
-- **1-Call Orientation & Delta Mode (`get_snapshot`)**: Fetch world, player, crosshair, GUI, nearby entities, optional compact HUD (`includeHud=true`), recent `WARN`/`ERROR` logs (auto-symbolized), and MCP safety flags — plus `sinceSeq` delta updates that send only changed keys.
-- **Non-Container & Mod Screen Control (`screen_ui`)**: Inspect live widgets (buttons, `EditBox` inputs, sliders) on any vanilla or modded `Screen`, click by index or text with `before -> after` receipts, edit text fields, or close screens cleanly.
-- **Session & Multi-Instance Discovery (`session_control`)**: List singleplayer saves and multiplayer servers, join/switch worlds or servers, disconnect cleanly via `mc.level.disconnect(...)` + saving/progress screens, and auto-discover live local client bridges (`~/.mcmcp/bridges/*.json`) with automatic dead-PID pruning and port fallback (`+0..+9`).
-- **Tick-Level Block Watcher (`watch_blocks`) & Registry Inspector (`list_registry`)**: Watch bounded 3D regions (`<= 4,096` blocks, `<= 10s`) tick-by-tick for exact block state changes (ghost blocks, server generators), and query counts or IDs across 10 live vanilla/modded registries.
-- **Action Recording & E2E Runner (`record_actions`, `scripts/mcp_e2e_runner.py`)**: Record live client flows into runnable JSON specs under `config/mcmcp_tests/` and run automated E2E verification with bridge auto-discovery and automatic failure screenshots.
-- **Multiplayer HUD, Race-Free Wait & Local Feedback (`get_hud_context`, `wait_for`, `send_chat`)**: Read sanitized Chat HUD, Scoreboard Sidebar, Bossbars, and Actionbar/Titles via Loom-remapped Mixin `@Accessor`s; wait race-free on Java 21 Virtual Threads (`sinceSeq`/`sinceId`); and render client-only HUD feedback via `send_chat(localOnly=true, overlay=true)` without sending server packets.
-- **Diagnostics, Symbolizer & Visual Markers (`query_logs`, `capture_screenshot`)**: Live Log4j2 capture with Intermediary-to-Mojang logger symbolization (`scripts/export_mappings.py` -> `config/mcmcp_mappings.tiny.gz`), `query_logs(source="crash_reports")` for recent crash dumps, and `capture_screenshot(marks=true)` saved under `screenshots/mcmcp/` with numbered entity overlays.
-- **Spatial Awareness & 8-Dir Terrain A\* (`local_map`, `move_to(pathfind=true)`)**: Compact 2D ASCII walkability grid (`P . ^ v ! #`) and bounded 8-direction A* with corner-clearance, `VoxelShape` carpet/fence/wall/liquid awareness, smoothed yaw (`25°/tick`), and hazard avoidance.
-- **2-Tier MCP Skill Mapping (`minecraft://skills/*`)**: Progressive-disclosure playbooks (`perf-audit`, `mixin-conflict`, `server-gui`, `packet-trace`, `rhino-script`, `multiplayer-mod-dev`) portable across every MCP client.
-- **Hardened Local-Only Security**: Forced loopback binding (`127.0.0.1`), anti-spoofing `Origin` validation, constant-time Bearer token auth, 2 MB body cap, Rhino `ClassShutter` + instruction/timeout watchdog, and instant **F9** emergency kill switch.
+## Quick Start
 
-## Build & Install
-
-Requires **JDK 21** and **Fabric Loader + Fabric API (1.21.11)**.
+**Requirements:** Java 21 · Minecraft `1.21.11` · Fabric Loader `>=0.18.0` · Fabric API (`0.141.3+1.21.11`).
 
 ```powershell
+# 1. Build (or grab the JAR from GitHub Releases)
 .\gradlew.bat build
-```
+# Output: build/libs/minecraft-mcp-1.4.0.jar -> drop into <instance>/mods/
 
-Install the remapped JAR into your Fabric 1.21.11 `mods/` folder:
-- `build/libs/minecraft-mcp-1.4.0.jar`
-
-Optional full 1.21.11 Intermediary -> Mojang symbolizer (10k+ classes, 81k+ fields/methods, ~744 KB):
-```powershell
+# 2. Optional: export full 1.21.11 Intermediary -> Mojang mappings (~744 KB)
 python scripts/export_mappings.py --out "<instance>/config/mcmcp_mappings.tiny.gz"
 ```
 
-## Configuration & Security
+### Connect an MCP Client
 
-On first launch, the mod creates `config/mcmcp.json` with an auto-generated bearer token (`mcmcp_...`) and writes discovery metadata to `~/.mcmcp/bridge.json` (plus `~/.mcmcp/bridges/<pid>.json`):
+**Direct Streamable HTTP:** `POST http://127.0.0.1:25580/mcp` · Header `Authorization: Bearer <authToken>` · Health `GET /health`.
 
-```json
-{
-  "enabled": true,
-  "host": "127.0.0.1",
-  "port": 25580,
-  "authToken": "mcmcp_<auto-generated>",
-  "requireAuth": true,
-  "allowScripts": true,
-  "allowInputSimulation": true,
-  "allowReflection": true,
-  "allowUiControl": true,
-  "writeDiscoveryFile": true,
-  "instanceName": "",
-  "showHudStatus": false,
-  "mainThreadTimeoutMs": 5000,
-  "scriptInstructionLimit": 2000000,
-  "scriptTimeoutMs": 2000
-}
-```
-
-- **Loopback-only binding**: non-loopback hosts are forcibly overridden to `127.0.0.1`.
-- **Emergency Kill Switch**: Press **`F9`** in-game or run **`/mcmcp stop`** to immediately halt all simulated keys, movement goals, and scripts. Run **`/mcmcp resume`** (or press **`F9`** again) to resume.
-- **In-game Commands**:
-  - `/mcmcp status` — Show endpoint URL, tool count, kill switch, and request count
-  - `/mcmcp stop` — Activate emergency kill switch
-  - `/mcmcp resume` — Resume MCP actions & scripts
-  - `/mcmcp token` — Display current bearer token (`/mcmcp token regenerate` to rotate)
-  - `/mcmcp clear` — Clear all 3D overlays and ring buffers
-
-## Connecting an MCP Client
-
-### Option A: Direct Streamable HTTP
-- Endpoint: `http://127.0.0.1:25580/mcp` (or auto-discovered port in `~/.mcmcp/bridge.json`)
-- Header: `Authorization: Bearer <authToken from config/mcmcp.json>`
-- Health check: `GET http://127.0.0.1:25580/health`
-
-### Option B: Stdio Bridge (Claude Desktop / Cursor / Bitter AI / Windsurf)
+**Stdio Bridge (Claude Desktop / Cursor / Windsurf / Bitter AI):**
 
 ```json
 {
@@ -100,43 +48,59 @@ On first launch, the mod creates `config/mcmcp.json` with an auto-generated bear
 }
 ```
 
-The bridge automatically discovers `~/.mcmcp/bridge.json` first, then falls back to `config/mcmcp.json` across `.minecraft`, Modrinth App profiles, and Prism Launcher instances (or override with `--url`, `--token`, `--config`, or `MCMCP_*` env vars).
+Auto-discovers `~/.mcmcp/bridge.json`, then falls back to `config/mcmcp.json` in `.minecraft`, Modrinth App, and Prism Launcher.
+Overrides: `--url`, `--token`, `--config`, or env vars `MCMCP_URL`, `MCMCP_TOKEN`, `MCMCP_INSTANCE`, `MCMCP_CONFIG`, `MCMCP_TIMEOUT_SEC` (default `15`).
 
-## MCP Catalog (39 Tools, 10 Resources, 4 Prompts)
+## MCP Surface (39 Tools · 10 Resources · 4 Prompts)
 
-### Tools (39)
+| Category | Count | Tools |
+|---|---|---|
+| Fast-Start, Batch & Wait | 3 | `get_snapshot` (`sinceSeq`, `includeHud`), `batch_call`, `wait_for` |
+| Status & Safety | 2 | `get_status`, `safety_control` |
+| World, HUD, GUI & Watch | 11 | `get_player_state`, `get_world_info`, `get_hud_context`, `local_map`, `scan_entities`, `scan_blocks`, `get_block_at`, `raycast`, `get_chunk_summary`, `inspect_gui`, `watch_blocks` |
+| Debugger & Registries | 11 | `get_metrics`, `query_logs` (`live`, `crash_reports`), `query_packets`, `query_events`, `list_mods`, `list_registry`, `inspect_object`, `inspect_class`, `inspect_mixins`, `set_overlay`, `clear_overlay` |
+| Action, UI & Session | 10 | `look_at`, `control_key`, `move_to`, `interact_world`, `interact_gui`, `screen_ui`, `session_control`, `record_actions`, `send_chat` (`localOnly`, `overlay`), `capture_screenshot` (`marks`) |
+| Live JS Scripting | 2 | `run_script`, `manage_scripts` |
 
-| Category | Tools |
-|---|---|
-| Agentic Fast-Start, Batching & Wait (3) | `get_snapshot` (`sinceSeq` & `includeHud`), `batch_call`, `wait_for` |
-| Status & Safety (2) | `get_status`, `safety_control` |
-| World / Entity / HUD / Spatial Scan (11) | `get_player_state`, `get_world_info`, `get_hud_context`, `local_map`, `scan_entities`, `scan_blocks`, `get_block_at`, `raycast`, `get_chunk_summary`, `inspect_gui`, `watch_blocks` |
-| Universal Debugger & Registries (11) | `get_metrics`, `query_logs` (`live` & `crash_reports`), `query_packets`, `query_events`, `list_mods`, `list_registry`, `inspect_object`, `inspect_class`, `inspect_mixins`, `set_overlay`, `clear_overlay` |
-| Action, Mod UI, Session & Recorder (10) | `look_at`, `control_key`, `move_to`, `interact_world`, `interact_gui`, `screen_ui`, `session_control`, `record_actions`, `send_chat` (`localOnly` & `overlay`), `capture_screenshot` (`marks`) |
-| Live JS Scripting (2) | `run_script`, `manage_scripts` |
+- **Resources (10):** `minecraft://snapshot`, `minecraft://status`, `minecraft://guide`, `minecraft://skills` + 6 playbooks (`perf-audit`, `mixin-conflict`, `server-gui`, `packet-trace`, `rhino-script`, `multiplayer-mod-dev`).
+- **Prompts (4):** `debug_performance`, `debug_mixins_and_mods`, `inspect_network_packets`, `author_live_script`.
 
-### Resources (10)
-- `minecraft://snapshot` — Compact live JSON snapshot of world, player, crosshair, open GUI, nearby entities, and MCP flags
-- `minecraft://status` — Current MCP server version, endpoint, safety flags, kill switch, and script counts
-- `minecraft://guide` — Concise Markdown agent quickstart cheat sheet
-- `minecraft://skills` — 2-tier skill catalog index (`minecraft://skills/perf-audit`, `mixin-conflict`, `server-gui`, `packet-trace`, `rhino-script`, `multiplayer-mod-dev`)
+## Architecture
 
-### Prompts (4)
-- `debug_performance` — Fast multi-tool FPS, frame-time, chunk hotspot, and error log audit
-- `debug_mixins_and_mods` — Inspect Fabric mods and SpongePowered Mixins on a target class
-- `inspect_network_packets` — Capture and analyze live C2S/S2C packet rates safely
-- `author_live_script` — Write and verify a sandboxed Rhino JS one-shot or persistent hook
+```mermaid
+flowchart LR
+    Client["MCP Client (HTTP or Stdio Bridge)"] --> HTTP["127.0.0.1:25580/mcp (+0..+9)"]
+    HTTP --> Guard["Bearer Auth · Loopback Origin · 2 MB Cap · F9 Kill Switch"]
+    Guard --> DX["Agentic Layer (Snapshot/Delta · Batch · Virtual-Thread Wait · Skills)"]
+    DX --> Main["MainThreadDispatcher (Render-Thread Safe, 5s Timeout)"]
+    Main --> Read["World / HUD / Mixin / Packet / Log / Registry Inspectors"]
+    Main --> Write["Input / A* / Screen UI / Session / Recorder / Rhino JS Sandbox"]
+```
+
+## Configuration, Security & Commands
+
+Generated on first launch at `config/mcmcp.json` (non-loopback `host` values are forcibly overridden to `127.0.0.1`):
+
+| Key | Default | Purpose |
+|---|---|---|
+| `enabled` / `host` / `port` | `true` / `127.0.0.1` / `25580` | Server bind (auto-fallback `+0..+9`) |
+| `requireAuth` / `authToken` | `true` / `mcmcp_<random>` | Constant-time Bearer token auth |
+| `allowScripts` / `allowInputSimulation` / `allowReflection` / `allowUiControl` | `true` | Granular capability toggles |
+| `writeDiscoveryFile` / `instanceName` / `showHudStatus` | `true` / `""` / `false` | Bridge discovery & optional HUD badge |
+| `mainThreadTimeoutMs` / `scriptTimeoutMs` / `scriptInstructionLimit` | `5000` / `2000` / `2000000` | Thread & Rhino JS watchdog limits |
+| `capturePacketFieldsByDefault` / `*BufferSize` (log, packet, event) | `false` / `2000` | Packet field capture & ring buffer caps |
+
+- **Emergency Kill Switch:** Press **`F9`** in-game or call `safety_control(action="stop")` to halt all keys, movement, and scripts immediately.
+- **Client Commands:** `/mcmcp status` · `/mcmcp stop` · `/mcmcp resume` · `/mcmcp token [regenerate]` · `/mcmcp clear`.
 
 ## Python Scripts (`scripts/`)
 
-Stdlib-only Python scripts:
-- `scripts/mcp_client.py` — Reusable HTTP JSON-RPC client (`get_snapshot`, `batch_call`, `list_tools`, `call_tool`)
-- `scripts/mcp_e2e_runner.py` — Automated E2E JSON test spec runner with bridge auto-discovery and failure screenshots
-- `scripts/export_mappings.py` — Export 1.21.11 Loom Intermediary -> Mojang Tiny v2 mappings for `SymbolResolver`
-- `scripts/debug_world_audit.py` — World, player, entity, block-entity, raycast, GUI, and chunk hotspot audit
-- `scripts/debug_perf_profiler.py` — Multi-sample FPS, heap/GC churn, event, and error log profiler
-- `scripts/debug_network_packets.py` — Live C2S/S2C packet rate & hotspot analyzer
-- `scripts/debug_mixins_and_js.py` — Mixin conflict auditor + Rhino JS sandbox & persistent tick monitor check
+Stdlib-only utilities (no external `pip` packages):
+
+- `mcp_client.py` — Reusable JSON-RPC client (`get_snapshot`, `batch_call`, `list_tools`, `call_tool`).
+- `mcp_e2e_runner.py` — Run recorded/custom JSON E2E specs with auto-discovery & failure screenshots: `python scripts/mcp_e2e_runner.py config/mcmcp_tests/<spec>.json`.
+- `export_mappings.py` — Export Loom 1.21.11 Intermediary -> Mojang Tiny v2 mappings.
+- `debug_world_audit.py` · `debug_perf_profiler.py` · `debug_network_packets.py` · `debug_mixins_and_js.py` — Ready-to-run diagnostic audits.
 
 ## License
 
