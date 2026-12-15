@@ -1,3 +1,5 @@
+![Minecraft MCP](assets/banner.png)
+
 # Minecraft Universal MCP
 
 [![Release](https://img.shields.io/github/v/release/brbrpatapimm/minecraft-mcp?label=release)](https://github.com/brbrpatapimm/minecraft-mcp/releases/latest)
