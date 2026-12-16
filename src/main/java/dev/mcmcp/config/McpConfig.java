@@ -37,6 +37,7 @@ public final class McpConfig {
     public int logBufferSize = 2000;
     public int packetBufferSize = 2000;
     public int eventBufferSize = 2000;
+    public int chatBufferSize = 200;
 
     public static Path getConfigPath() {
         return FabricLoader.getInstance().getConfigDir().resolve(FILE_NAME);

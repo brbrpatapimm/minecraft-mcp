@@ -51,6 +51,56 @@ public final class LocalPathfinder {
         return true;
     }
 
+    /**
+     * True when the exact target coordinates cannot be occupied by a player's feet/head
+     * (solid block, tall barrier, or hazard at feet or head).
+     */
+    public static boolean isGoalBlocked(GridAccess grid, NodePos goal) {
+        if (grid == null || goal == null) return false;
+        int x = goal.x();
+        int y = goal.y();
+        int z = goal.z();
+        return grid.isSolid(x, y, z)
+                || grid.isSolid(x, y + 1, z)
+                || grid.isHazard(x, y, z)
+                || grid.isHazard(x, y + 1, z)
+                || grid.isTallBarrier(x, y, z);
+    }
+
+    /**
+     * Rolling-horizon local A* planner: when finalGoal exceeds local radius, plans a bounded
+     * intermediate segment (~segmentStep blocks) along the vector toward finalGoal.
+     * Fails fast with reason "goal_blocked" when finalGoal is within local radius and occupied by solid/hazard.
+     */
+    public static PathResult findRollingSegment(GridAccess grid, NodePos start, NodePos finalGoal, int segmentStep, int maxRadius, int maxExpansions) {
+        int rad = Math.max(4, Math.min(maxRadius, MAX_RADIUS));
+        int dx = finalGoal.x() - start.x();
+        int dz = finalGoal.z() - start.z();
+        if (Math.abs(dx) <= rad && Math.abs(dz) <= rad) {
+            if (isGoalBlocked(grid, finalGoal)) {
+                return new PathResult(false, List.of(), 0, "goal_blocked");
+            }
+            return findPath(grid, start, finalGoal, rad, maxExpansions);
+        }
+        double dist = Math.hypot(dx, dz);
+        double step = Math.max(8.0, Math.min(segmentStep, rad - 4));
+        double ratio = step / Math.max(dist, 1.0);
+        int sx = start.x() + (int) Math.round(dx * ratio);
+        int sz = start.z() + (int) Math.round(dz * ratio);
+        int sy = start.y();
+        for (int dy : new int[]{0, 1, -1, 2, -2, 3, -3}) {
+            if (isStandable(grid, sx, start.y() + dy, sz)) {
+                sy = start.y() + dy;
+                break;
+            }
+        }
+        PathResult seg = findPath(grid, start, new NodePos(sx, sy, sz), rad, maxExpansions);
+        if (!seg.waypoints().isEmpty()) {
+            return new PathResult(seg.found(), seg.waypoints(), seg.expandedNodes(), "rolling_segment");
+        }
+        return seg;
+    }
+
     public static PathResult findPath(GridAccess grid, NodePos start, NodePos goal, int maxRadius, int maxExpansions) {
         int rad = Math.max(4, Math.min(maxRadius, MAX_RADIUS));
         int budget = Math.max(100, Math.min(maxExpansions, MAX_NODE_EXPANSIONS));

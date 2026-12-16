@@ -54,27 +54,33 @@ public final class EventWaiter {
             return JsonUtil.error("Missing required parameter 'event'.", "Use one of: gui_open, gui_close, chat_match, packet_seen, move_done, world_change.");
         }
         if (safetyGuard.isKillSwitchActive()) {
-            return JsonUtil.error("wait_for aborted: MCP Kill Switch is active.");
+            return JsonUtil.errorWithCode("KILL_SWITCH_ACTIVE", "wait_for aborted: MCP Kill Switch is active.");
         }
 
         long sinceSeq = (args != null && args.has("sinceSeq") && !args.get("sinceSeq").isJsonNull())
-                ? args.get("sinceSeq").getAsLong()
+                ? JsonUtil.getLong(args, "sinceSeq", -1L)
                 : ((args != null && args.has("sinceId") && !args.get("sinceId").isJsonNull())
-                ? args.get("sinceId").getAsLong()
+                ? JsonUtil.getLong(args, "sinceId", -1L)
                 : -1L);
+        Long expectedEpoch = (args != null && args.has("expectedEpoch") && !args.get("expectedEpoch").isJsonNull())
+                ? JsonUtil.getLong(args, "expectedEpoch", 0L)
+                : null;
+        Long moveId = (args != null && args.has("moveId") && !args.get("moveId").isJsonNull())
+                ? JsonUtil.getLong(args, "moveId", 0L)
+                : null;
 
         return switch (event) {
-            case "chat_match" -> waitForChat(filter, useRegex, sinceSeq, timeoutMs, t0);
-            case "packet_seen" -> waitForPacket(filter, JsonUtil.getString(args, "direction", ""), sinceSeq, timeoutMs, t0);
+            case "chat_match" -> waitForChat(filter, useRegex, sinceSeq, expectedEpoch, timeoutMs, t0);
+            case "packet_seen" -> waitForPacket(filter, JsonUtil.getString(args, "direction", ""), sinceSeq, expectedEpoch, timeoutMs, t0);
             case "gui_open" -> waitForGui(true, filter, timeoutMs, t0);
             case "gui_close" -> waitForGui(false, filter, timeoutMs, t0);
-            case "move_done" -> waitForMoveDone(timeoutMs, t0);
+            case "move_done" -> waitForMoveDone(moveId, timeoutMs, t0);
             case "world_change" -> waitForWorldChange(timeoutMs, t0);
             default -> JsonUtil.error("Unknown wait_for event: '" + event + "'.", "Valid events: gui_open, gui_close, chat_match, packet_seen, move_done, world_change.");
         };
     }
 
-    private JsonObject waitForChat(String filter, boolean useRegex, long sinceSeq, int timeoutMs, long t0) {
+    private JsonObject waitForChat(String filter, boolean useRegex, long sinceSeq, Long expectedEpoch, int timeoutMs, long t0) {
         Pattern pat;
         try {
             pat = (useRegex && !filter.isEmpty()) ? Pattern.compile(filter, Pattern.CASE_INSENSITIVE) : null;
@@ -94,37 +100,52 @@ public final class EventWaiter {
         // Register listener BEFORE scanning buffer to eliminate race-condition window
         hudScanner.addChatListener(listener);
         try {
-            if (sinceSeq >= 0) {
-                HudContextScanner.ChatEntry buffered = hudScanner.findFirstChatSince(sinceSeq, filter, useRegex);
-                if (buffered != null) {
-                    JsonObject res = matchedResult("chat_match", t0, buffered.toJson());
-                    res.addProperty("fromBuffer", true);
-                    res.addProperty("latestChatSeq", hudScanner.getLatestChatSeq());
-                    return res;
-                }
+            HudContextScanner.ChatScanResult scan = hudScanner.scanFirstChatSince(sinceSeq, expectedEpoch, filter, useRegex);
+            long watchEpoch = expectedEpoch != null ? expectedEpoch : scan.snapshot().bufferEpoch();
+
+            if (scan.gap().bufferGap() && ("explicit_clear".equals(scan.gap().gapReason()) || scan.matched() == null)) {
+                JsonObject res = bufferGapResult("chat_match", t0);
+                BufferIntegrity.attachChatMetadata(res, scan.snapshot(), scan.gap());
+                return res;
+            }
+            if (sinceSeq >= 0 && scan.matched() != null) {
+                JsonObject res = matchedResult("chat_match", t0, scan.matched().toJson());
+                res.addProperty("fromBuffer", true);
+                BufferIntegrity.attachChatMetadata(res, scan.snapshot(), scan.gap());
+                return res;
             }
             long deadline = t0 + timeoutMs;
             while (System.currentTimeMillis() < deadline) {
                 if (safetyGuard.isKillSwitchActive()) {
                     return abortedResult("chat_match", t0);
                 }
+                BufferIntegrity.BufferSnapshot curSnap = hudScanner.getBufferSnapshot();
+                if (curSnap.bufferEpoch() != watchEpoch) {
+                    JsonObject res = bufferGapResult("chat_match", t0);
+                    BufferIntegrity.attachChatMetadata(res, curSnap, new BufferIntegrity.GapReport(true, "explicit_clear", null, null));
+                    return res;
+                }
                 long rem = Math.min(100L, Math.max(1L, deadline - System.currentTimeMillis()));
                 try {
                     HudContextScanner.ChatEntry matched = future.get(rem, TimeUnit.MILLISECONDS);
                     JsonObject res = matchedResult("chat_match", t0, matched.toJson());
                     res.addProperty("fromBuffer", false);
-                    res.addProperty("latestChatSeq", hudScanner.getLatestChatSeq());
+                    BufferIntegrity.attachChatMetadata(res, hudScanner.getBufferSnapshot(), BufferIntegrity.GapReport.NONE);
                     return res;
                 } catch (TimeoutException ignored) {
                 }
             }
-            JsonObject to = timeoutResult("chat_match", timeoutMs, t0);
-            to.addProperty("latestChatSeq", hudScanner.getLatestChatSeq());
+            BufferIntegrity.BufferSnapshot endSnap = hudScanner.getBufferSnapshot();
+            BufferIntegrity.GapReport endGap = endSnap.bufferEpoch() != watchEpoch
+                    ? new BufferIntegrity.GapReport(true, "explicit_clear", null, null)
+                    : BufferIntegrity.GapReport.NONE;
+            JsonObject to = endGap.bufferGap() ? bufferGapResult("chat_match", t0) : timeoutResult("chat_match", timeoutMs, t0);
+            BufferIntegrity.attachChatMetadata(to, endSnap, endGap);
             return to;
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
             JsonObject to = timeoutResult("chat_match", timeoutMs, t0);
-            to.addProperty("latestChatSeq", hudScanner.getLatestChatSeq());
+            BufferIntegrity.attachChatMetadata(to, hudScanner.getBufferSnapshot(), BufferIntegrity.GapReport.NONE);
             return to;
         } catch (Throwable t) {
             return JsonUtil.error("wait_for(chat_match) failed: " + t.getMessage());
@@ -133,7 +154,7 @@ public final class EventWaiter {
         }
     }
 
-    private JsonObject waitForPacket(String filter, String direction, long sinceId, int timeoutMs, long t0) {
+    private JsonObject waitForPacket(String filter, String direction, long sinceId, Long expectedEpoch, int timeoutMs, long t0) {
         String filterLower = filter.toLowerCase(Locale.ROOT);
         String dirUpper = direction == null ? "" : direction.trim().toUpperCase(Locale.ROOT);
         CompletableFuture<PacketInspector.PacketRecord> future = new CompletableFuture<>();
@@ -150,37 +171,60 @@ public final class EventWaiter {
         // Register listener BEFORE scanning buffer to eliminate race-condition window
         packetInspector.addListener(listener);
         try {
-            if (sinceId >= 0) {
-                PacketInspector.PacketRecord buffered = packetInspector.findFirstSince(sinceId, dirUpper, filterLower);
-                if (buffered != null) {
-                    JsonObject res = matchedResult("packet_seen", t0, buffered.toJson(false));
-                    res.addProperty("fromBuffer", true);
-                    res.addProperty("latestPacketId", packetInspector.getLatestId());
-                    return res;
-                }
+            PacketInspector.PacketScanResult scan = packetInspector.scanFirstSince(sinceId, expectedEpoch, dirUpper, filterLower);
+            long watchEpoch = expectedEpoch != null ? expectedEpoch : scan.snapshot().bufferEpoch();
+
+            if (scan.gap().bufferGap() && ("explicit_clear".equals(scan.gap().gapReason()) || scan.matched() == null)) {
+                JsonObject res = bufferGapResult("packet_seen", t0);
+                res.addProperty("latestPacketId", scan.snapshot().latestId());
+                BufferIntegrity.attachMetadata(res, scan.snapshot(), scan.gap());
+                return res;
+            }
+            if (sinceId >= 0 && scan.matched() != null) {
+                JsonObject res = matchedResult("packet_seen", t0, scan.matched().toJson(false));
+                res.addProperty("fromBuffer", true);
+                res.addProperty("latestPacketId", scan.snapshot().latestId());
+                BufferIntegrity.attachMetadata(res, scan.snapshot(), scan.gap());
+                return res;
             }
             long deadline = t0 + timeoutMs;
             while (System.currentTimeMillis() < deadline) {
                 if (safetyGuard.isKillSwitchActive()) {
                     return abortedResult("packet_seen", t0);
                 }
+                BufferIntegrity.BufferSnapshot curSnap = packetInspector.getBufferSnapshot();
+                if (curSnap.bufferEpoch() != watchEpoch) {
+                    JsonObject res = bufferGapResult("packet_seen", t0);
+                    res.addProperty("latestPacketId", curSnap.latestId());
+                    BufferIntegrity.attachMetadata(res, curSnap, new BufferIntegrity.GapReport(true, "explicit_clear", null, null));
+                    return res;
+                }
                 long rem = Math.min(100L, Math.max(1L, deadline - System.currentTimeMillis()));
                 try {
                     PacketInspector.PacketRecord matched = future.get(rem, TimeUnit.MILLISECONDS);
+                    BufferIntegrity.BufferSnapshot snap = packetInspector.getBufferSnapshot();
                     JsonObject res = matchedResult("packet_seen", t0, matched.toJson(false));
                     res.addProperty("fromBuffer", false);
-                    res.addProperty("latestPacketId", packetInspector.getLatestId());
+                    res.addProperty("latestPacketId", snap.latestId());
+                    BufferIntegrity.attachMetadata(res, snap, BufferIntegrity.GapReport.NONE);
                     return res;
                 } catch (TimeoutException ignored) {
                 }
             }
-            JsonObject to = timeoutResult("packet_seen", timeoutMs, t0);
-            to.addProperty("latestPacketId", packetInspector.getLatestId());
+            BufferIntegrity.BufferSnapshot endSnap = packetInspector.getBufferSnapshot();
+            BufferIntegrity.GapReport endGap = endSnap.bufferEpoch() != watchEpoch
+                    ? new BufferIntegrity.GapReport(true, "explicit_clear", null, null)
+                    : BufferIntegrity.GapReport.NONE;
+            JsonObject to = endGap.bufferGap() ? bufferGapResult("packet_seen", t0) : timeoutResult("packet_seen", timeoutMs, t0);
+            to.addProperty("latestPacketId", endSnap.latestId());
+            BufferIntegrity.attachMetadata(to, endSnap, endGap);
             return to;
         } catch (InterruptedException ie) {
             Thread.currentThread().interrupt();
+            BufferIntegrity.BufferSnapshot endSnap = packetInspector.getBufferSnapshot();
             JsonObject to = timeoutResult("packet_seen", timeoutMs, t0);
-            to.addProperty("latestPacketId", packetInspector.getLatestId());
+            to.addProperty("latestPacketId", endSnap.latestId());
+            BufferIntegrity.attachMetadata(to, endSnap, BufferIntegrity.GapReport.NONE);
             return to;
         } catch (Throwable t) {
             return JsonUtil.error("wait_for(packet_seen) failed: " + t.getMessage());
@@ -221,19 +265,18 @@ public final class EventWaiter {
         return timeoutResult(wantOpen ? "gui_open" : "gui_close", timeoutMs, t0);
     }
 
-    private JsonObject waitForMoveDone(int timeoutMs, long t0) {
-        long deadline = t0 + timeoutMs;
-        while (System.currentTimeMillis() < deadline) {
-            if (safetyGuard.isKillSwitchActive()) {
-                return abortedResult("move_done", t0);
-            }
-            JsonObject st = actionSimulator.getActiveState();
-            if (!st.has("activeMoveGoal")) {
-                return matchedResult("move_done", t0, st);
-            }
-            if (!sleepStep(deadline)) break;
-        }
-        return timeoutResult("move_done", timeoutMs, t0);
+    private JsonObject waitForMoveDone(Long moveId, int timeoutMs, long t0) {
+        return actionSimulator.awaitMoveTerminal(moveId, timeoutMs, t0, safetyGuard::isKillSwitchActive);
+    }
+
+    private static JsonObject bufferGapResult(String event, long t0) {
+        JsonObject res = new JsonObject();
+        res.addProperty("ok", true);
+        res.addProperty("matched", false);
+        res.addProperty("timedOut", false);
+        res.addProperty("event", event);
+        res.addProperty("elapsedMs", System.currentTimeMillis() - t0);
+        return res;
     }
 
     private JsonObject waitForWorldChange(int timeoutMs, long t0) {
@@ -302,6 +345,7 @@ public final class EventWaiter {
         res.addProperty("aborted", true);
         res.addProperty("event", event);
         res.addProperty("elapsedMs", System.currentTimeMillis() - t0);
+        res.addProperty("errorCode", "KILL_SWITCH_ACTIVE");
         res.addProperty("error", "Aborted: MCP Kill Switch is active.");
         return res;
     }

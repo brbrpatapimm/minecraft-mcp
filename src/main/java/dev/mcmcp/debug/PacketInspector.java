@@ -5,6 +5,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonPrimitive;
+import dev.mcmcp.core.BufferIntegrity;
 import net.minecraft.network.protocol.Packet;
 
 import java.lang.reflect.Field;
@@ -33,14 +34,20 @@ public final class PacketInspector {
             JsonObject fields
     ) {
         public JsonObject toJson(boolean includeFields) {
+            return toJson(includeFields, false);
+        }
+
+        public JsonObject toJson(boolean includeFields, boolean compact) {
             JsonObject o = new JsonObject();
             o.addProperty("id", id);
-            o.addProperty("timestampMs", timestampMs);
             o.addProperty("direction", direction);
             o.addProperty("packetId", packetId);
-            o.addProperty("className", className);
-            if (includeFields && fields != null) {
-                o.add("fields", fields);
+            if (!compact) {
+                o.addProperty("timestampMs", timestampMs);
+                o.addProperty("className", className);
+                if (includeFields && fields != null) {
+                    o.add("fields", fields);
+                }
             }
             return o;
         }
@@ -53,9 +60,13 @@ public final class PacketInspector {
         void onPacket(PacketRecord record);
     }
 
+    public record PacketScanResult(PacketRecord matched, BufferIntegrity.BufferSnapshot snapshot, BufferIntegrity.GapReport gap) {}
+
     private final int maxEntries;
     private final Deque<PacketRecord> buffer = new ArrayDeque<>();
-    private final AtomicLong nextId = new AtomicLong(1);
+    private long nextId = 1L;
+    private long bufferEpoch = 1L;
+    private long evictedCount = 0L;
     private final AtomicBoolean captureEnabled = new AtomicBoolean(true);
     private final AtomicBoolean captureFields;
     private final ConcurrentHashMap<String, AtomicLong> countsByPacket = new ConcurrentHashMap<>();
@@ -81,7 +92,45 @@ public final class PacketInspector {
     }
 
     public long getLatestId() {
-        return Math.max(0L, nextId.get() - 1L);
+        synchronized (buffer) {
+            return Math.max(0L, nextId - 1L);
+        }
+    }
+
+    public BufferIntegrity.BufferSnapshot getBufferSnapshot() {
+        synchronized (buffer) {
+            return snapshotLocked();
+        }
+    }
+
+    private BufferIntegrity.BufferSnapshot snapshotLocked() {
+        Long oldest = buffer.isEmpty() ? null : buffer.peekFirst().id();
+        return new BufferIntegrity.BufferSnapshot(Math.max(0L, nextId - 1L), oldest, bufferEpoch, evictedCount, maxEntries, buffer.size());
+    }
+
+    public PacketScanResult scanFirstSince(long sinceId, Long expectedEpoch, String dirUpper, String filterLower) {
+        synchronized (buffer) {
+            BufferIntegrity.BufferSnapshot snap = snapshotLocked();
+            BufferIntegrity.GapReport gap = BufferIntegrity.evaluateGap(snap, sinceId, expectedEpoch);
+            PacketRecord found = null;
+            if (sinceId >= 0) {
+                for (PacketRecord rec : buffer) {
+                    if (rec.id() <= sinceId) continue;
+                    if (dirUpper != null && !dirUpper.isEmpty() && !"ALL".equals(dirUpper)
+                            && !rec.direction().equalsIgnoreCase(dirUpper)) {
+                        continue;
+                    }
+                    if (filterLower != null && !filterLower.isEmpty()
+                            && !rec.packetId().toLowerCase(Locale.ROOT).contains(filterLower)
+                            && !rec.className().toLowerCase(Locale.ROOT).contains(filterLower)) {
+                        continue;
+                    }
+                    found = rec;
+                    break;
+                }
+            }
+            return new PacketScanResult(found, snap, gap);
+        }
     }
 
     /**
@@ -89,23 +138,7 @@ public final class PacketInspector {
      * Used by EventWaiter to avoid race conditions when a packet arrives between two tool turns.
      */
     public PacketRecord findFirstSince(long sinceId, String dirUpper, String filterLower) {
-        if (sinceId < 0) return null;
-        synchronized (buffer) {
-            for (PacketRecord rec : buffer) {
-                if (rec.id() <= sinceId) continue;
-                if (dirUpper != null && !dirUpper.isEmpty() && !"ALL".equals(dirUpper)
-                        && !rec.direction().equalsIgnoreCase(dirUpper)) {
-                    continue;
-                }
-                if (filterLower != null && !filterLower.isEmpty()
-                        && !rec.packetId().toLowerCase(Locale.ROOT).contains(filterLower)
-                        && !rec.className().toLowerCase(Locale.ROOT).contains(filterLower)) {
-                    continue;
-                }
-                return rec;
-            }
-        }
-        return null;
+        return scanFirstSince(sinceId, null, dirUpper, filterLower).matched();
     }
 
     public void setCaptureEnabled(boolean enabled) {
@@ -145,18 +178,18 @@ public final class PacketInspector {
         countsByPacket.computeIfAbsent(statKey, k -> new AtomicLong(0)).incrementAndGet();
 
         JsonObject fields = captureFields.get() ? extractShallowFields(packet) : null;
-        PacketRecord rec = new PacketRecord(
-                nextId.getAndIncrement(),
-                System.currentTimeMillis(),
-                direction,
-                packetTypeId,
-                className,
-                fields
-        );
+        recordRaw(direction, packetTypeId, className, fields);
+    }
 
+    public PacketRecord recordRaw(String direction, String packetTypeId, String className, JsonObject fields) {
+        long now = System.currentTimeMillis();
+        PacketRecord rec;
         synchronized (buffer) {
+            long id = nextId++;
+            rec = new PacketRecord(id, now, direction, packetTypeId, className, fields);
             while (buffer.size() >= maxEntries) {
                 buffer.removeFirst();
+                evictedCount++;
             }
             buffer.addLast(rec);
         }
@@ -166,9 +199,18 @@ public final class PacketInspector {
             } catch (Throwable ignored) {
             }
         }
+        return rec;
     }
 
     public JsonObject query(String directionFilter, String nameFilter, String regexFilter, long sinceId, int limit, boolean includeFields) {
+        return query(directionFilter, nameFilter, regexFilter, sinceId, limit, includeFields, null);
+    }
+
+    public JsonObject query(String directionFilter, String nameFilter, String regexFilter, long sinceId, int limit, boolean includeFields, Long expectedEpoch) {
+        return query(directionFilter, nameFilter, regexFilter, sinceId, limit, includeFields, expectedEpoch, false);
+    }
+
+    public JsonObject query(String directionFilter, String nameFilter, String regexFilter, long sinceId, int limit, boolean includeFields, Long expectedEpoch, boolean compact) {
         int safeLimit = Math.max(1, Math.min(limit <= 0 ? 50 : limit, 300));
         String dirUpper = (directionFilter == null || directionFilter.isBlank()) ? null : directionFilter.toUpperCase(Locale.ROOT);
         String nameLower = (nameFilter == null || nameFilter.isBlank()) ? null : nameFilter.toLowerCase(Locale.ROOT);
@@ -176,14 +218,12 @@ public final class PacketInspector {
 
         JsonArray items = new JsonArray();
         int matchedCount = 0;
-        long latestId = 0;
-        int buffered;
+        BufferIntegrity.BufferSnapshot snap;
+        BufferIntegrity.GapReport gap;
 
         synchronized (buffer) {
-            buffered = buffer.size();
-            if (!buffer.isEmpty()) {
-                latestId = buffer.peekLast().id();
-            }
+            snap = snapshotLocked();
+            gap = BufferIntegrity.evaluateGap(snap, sinceId, expectedEpoch);
             Deque<PacketRecord> matched = new ArrayDeque<>();
             for (PacketRecord rec : buffer) {
                 if (rec.id() <= sinceId) continue;
@@ -206,15 +246,15 @@ public final class PacketInspector {
                 matched.addLast(rec);
             }
             for (PacketRecord rec : matched) {
-                items.add(rec.toJson(includeFields));
+                items.add(rec.toJson(includeFields, compact));
             }
         }
 
         JsonObject res = new JsonObject();
+        res.addProperty("ok", true);
         res.addProperty("captureEnabled", captureEnabled.get());
         res.addProperty("captureFieldsEnabled", captureFields.get());
-        res.addProperty("buffered", buffered);
-        res.addProperty("latestId", latestId);
+        BufferIntegrity.attachMetadata(res, snap, gap);
         res.addProperty("totalInbound", totalInbound.get());
         res.addProperty("totalOutbound", totalOutbound.get());
         res.addProperty("matched", matchedCount);
@@ -249,6 +289,7 @@ public final class PacketInspector {
     public void clear() {
         synchronized (buffer) {
             buffer.clear();
+            bufferEpoch++;
         }
         countsByPacket.clear();
         totalInbound.set(0);

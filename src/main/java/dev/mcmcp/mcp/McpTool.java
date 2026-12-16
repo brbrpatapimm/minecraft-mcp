@@ -2,6 +2,7 @@ package dev.mcmcp.mcp;
 
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import dev.mcmcp.core.SafetyGuard;
 
 import java.util.function.Function;
 
@@ -10,7 +11,8 @@ public record McpTool(
         String description,
         JsonObject inputSchema,
         Function<JsonObject, JsonElement> handler,
-        Annotations annotations
+        Annotations annotations,
+        Function<JsonObject, SafetyGuard.AccessLevel> accessClassifier
 ) {
     public record Annotations(
             boolean readOnlyHint,
@@ -39,7 +41,34 @@ public record McpTool(
             JsonObject inputSchema,
             Function<JsonObject, JsonElement> handler
     ) {
-        this(name, description, inputSchema, handler, Annotations.READ_ONLY);
+        this(name, description, inputSchema, handler, Annotations.READ_ONLY, defaultClassifier(Annotations.READ_ONLY));
+    }
+
+    public McpTool(
+            String name,
+            String description,
+            JsonObject inputSchema,
+            Function<JsonObject, JsonElement> handler,
+            Annotations annotations
+    ) {
+        this(name, description, inputSchema, handler, annotations, defaultClassifier(annotations));
+    }
+
+    public SafetyGuard.AccessLevel classifyAccess(JsonObject args) {
+        if (accessClassifier != null) {
+            SafetyGuard.AccessLevel level = accessClassifier.apply(args != null ? args : new JsonObject());
+            if (level != null) return level;
+        }
+        return (annotations == null || annotations.readOnlyHint())
+                ? SafetyGuard.AccessLevel.READ_ONLY
+                : SafetyGuard.AccessLevel.MUTATING;
+    }
+
+    private static Function<JsonObject, SafetyGuard.AccessLevel> defaultClassifier(Annotations annotations) {
+        SafetyGuard.AccessLevel fixed = (annotations == null || annotations.readOnlyHint())
+                ? SafetyGuard.AccessLevel.READ_ONLY
+                : SafetyGuard.AccessLevel.MUTATING;
+        return args -> fixed;
     }
 
     public JsonObject toDescriptor() {

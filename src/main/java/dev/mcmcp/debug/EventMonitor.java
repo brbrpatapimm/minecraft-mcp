@@ -2,6 +2,7 @@ package dev.mcmcp.debug;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import dev.mcmcp.core.BufferIntegrity;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientEntityEvents;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
@@ -37,7 +38,9 @@ public final class EventMonitor {
 
     private final int maxEntries;
     private final Deque<ClientEvent> buffer = new ArrayDeque<>();
-    private final AtomicLong nextId = new AtomicLong(1);
+    private long nextId = 1L;
+    private long bufferEpoch = 1L;
+    private long evictedCount = 0L;
 
     private String lastScreenClass = null;
     private String lastDimension = null;
@@ -156,35 +159,41 @@ public final class EventMonitor {
     }
 
     public void emit(String type, JsonObject data) {
-        ClientEvent ev = new ClientEvent(
-                nextId.getAndIncrement(),
-                System.currentTimeMillis(),
-                type,
-                data != null ? data : new JsonObject()
-        );
+        long now = System.currentTimeMillis();
+        JsonObject safeData = data != null ? data : new JsonObject();
         synchronized (buffer) {
+            long id = nextId++;
+            ClientEvent ev = new ClientEvent(id, now, type, safeData);
             while (buffer.size() >= maxEntries) {
                 buffer.removeFirst();
+                evictedCount++;
             }
             buffer.addLast(ev);
         }
     }
 
+    private BufferIntegrity.BufferSnapshot snapshotLocked() {
+        Long oldest = buffer.isEmpty() ? null : buffer.peekFirst().id();
+        return new BufferIntegrity.BufferSnapshot(Math.max(0L, nextId - 1L), oldest, bufferEpoch, evictedCount, maxEntries, buffer.size());
+    }
+
     public JsonObject query(String typeFilter, String regexFilter, long sinceId, int limit) {
+        return query(typeFilter, regexFilter, sinceId, limit, null);
+    }
+
+    public JsonObject query(String typeFilter, String regexFilter, long sinceId, int limit, Long expectedEpoch) {
         int safeLimit = Math.max(1, Math.min(limit <= 0 ? 50 : limit, 300));
         String typeLower = (typeFilter == null || typeFilter.isBlank()) ? null : typeFilter.toLowerCase(Locale.ROOT);
         Pattern pattern = (regexFilter == null || regexFilter.isBlank()) ? null : Pattern.compile(regexFilter, Pattern.CASE_INSENSITIVE);
 
         JsonArray items = new JsonArray();
         int matchedCount = 0;
-        long latestId = 0;
-        int buffered;
+        BufferIntegrity.BufferSnapshot snap;
+        BufferIntegrity.GapReport gap;
 
         synchronized (buffer) {
-            buffered = buffer.size();
-            if (!buffer.isEmpty()) {
-                latestId = buffer.peekLast().id();
-            }
+            snap = snapshotLocked();
+            gap = BufferIntegrity.evaluateGap(snap, sinceId, expectedEpoch);
             Deque<ClientEvent> matched = new ArrayDeque<>();
             for (ClientEvent ev : buffer) {
                 if (ev.id() <= sinceId) continue;
@@ -202,8 +211,8 @@ public final class EventMonitor {
         }
 
         JsonObject res = new JsonObject();
-        res.addProperty("buffered", buffered);
-        res.addProperty("latestId", latestId);
+        res.addProperty("ok", true);
+        BufferIntegrity.attachMetadata(res, snap, gap);
         res.addProperty("matched", matchedCount);
         res.addProperty("returned", items.size());
         res.add("events", items);
@@ -213,6 +222,7 @@ public final class EventMonitor {
     public void clear() {
         synchronized (buffer) {
             buffer.clear();
+            bufferEpoch++;
         }
     }
 }

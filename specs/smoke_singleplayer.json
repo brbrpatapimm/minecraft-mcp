@@ -1,0 +1,116 @@
+{
+  "schemaVersion": 2,
+  "name": "smoke_singleplayer_full_mutations",
+  "description": "Singleplayer-only smoke test covering movement (moveId propagation), input hold/auto-release cleanup, action recorder, overlay auto-cleanup, and HUD/world telemetry. Auto-skips on multiplayer servers.",
+  "tags": ["smoke", "singleplayer", "mutations"],
+  "screenshotOnFailure": true,
+  "preflight": {
+    "enabled": true,
+    "checkKillSwitch": true,
+    "requireInWorld": true,
+    "requireInputSimulation": true,
+    "requireNoPersistentScripts": true,
+    "requireMode": "singleplayer",
+    "skipOnModeMismatch": true
+  },
+  "cleanupPolicy": {
+    "releaseOwnedKeys": true,
+    "cancelOwnedMoves": true,
+    "closeMutatedGui": true,
+    "clearOwnedOverlays": true,
+    "stopOwnedScripts": true
+  },
+  "steps": [
+    {
+      "id": "capture_origin",
+      "tool": "get_player_state",
+      "saveAs": "origin",
+      "expect": [
+        {"path": "ok", "op": "eq", "value": true}
+      ]
+    },
+    {
+      "id": "verify_block_under_feet",
+      "tool": "get_block_at",
+      "arguments": {
+        "x": "${origin.blockPos.x}",
+        "y": "${origin.blockPos.y}",
+        "z": "${origin.blockPos.z}"
+      },
+      "expect": [
+        {"path": "ok", "op": "eq", "value": true},
+        {"path": "id", "op": "exists", "value": true}
+      ]
+    },
+    {
+      "id": "start_short_move_to_current_pos",
+      "tool": "move_to",
+      "arguments": {
+        "x": "${origin.pos.x}",
+        "y": "${origin.pos.y}",
+        "z": "${origin.pos.z}",
+        "tolerance": 1.5,
+        "timeoutMs": 3000
+      },
+      "saveAs": "mv",
+      "expect": [
+        {"path": "ok", "op": "eq", "value": true},
+        {"path": "moveId", "op": "gte", "value": 1}
+      ]
+    },
+    {
+      "id": "wait_for_move_done_auto_moveid",
+      "tool": "wait_for",
+      "arguments": {
+        "event": "move_done",
+        "timeoutMs": 4000
+      },
+      "expect": [
+        {"path": "ok", "op": "eq", "value": true},
+        {"path": "matched", "op": "eq", "value": true}
+      ]
+    },
+    {
+      "id": "hold_sneak_for_ownership_cleanup",
+      "tool": "control_key",
+      "arguments": {
+        "action": "hold",
+        "key": "sneak"
+      },
+      "expect": [
+        {"path": "ok", "op": "eq", "value": true}
+      ]
+    },
+    {
+      "id": "record_actions_start",
+      "tool": "record_actions",
+      "arguments": {"action": "start"},
+      "expect": [{"path": "ok", "op": "eq", "value": true}]
+    },
+    {
+      "id": "create_overlay_for_cleanup",
+      "tool": "set_overlay",
+      "arguments": {
+        "id": "mcmcp_smoke_sp_ov",
+        "text": "Singleplayer Smoke"
+      },
+      "expect": [{"path": "ok", "op": "eq", "value": true}]
+    },
+    {
+      "id": "record_actions_stop",
+      "tool": "record_actions",
+      "arguments": {"action": "stop"},
+      "expect": [
+        {"path": "ok", "op": "eq", "value": true},
+        {"path": "recording", "op": "eq", "value": false}
+      ]
+    },
+    {
+      "id": "assert_metrics_singleplayer",
+      "assertMetrics": {
+        "minFps": 1,
+        "maxP95FrameMs": 250.0
+      }
+    }
+  ]
+}

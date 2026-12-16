@@ -42,6 +42,15 @@ public final class JsonUtil {
         }
     }
 
+    public static long getLong(JsonObject obj, String key, long def) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return def;
+        try {
+            return obj.get(key).getAsLong();
+        } catch (Exception e) {
+            return def;
+        }
+    }
+
     public static double getDouble(JsonObject obj, String key, double def) {
         if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return def;
         try {
@@ -158,6 +167,18 @@ public final class JsonUtil {
     public static JsonObject error(String message, String hint) {
         JsonObject o = error(message);
         if (hint != null && !hint.isBlank()) o.addProperty("hint", hint);
+        return o;
+    }
+
+    public static JsonObject errorWithCode(String errorCode, String message) {
+        return errorWithCode(errorCode, message, null);
+    }
+
+    public static JsonObject errorWithCode(String errorCode, String message, String hint) {
+        JsonObject o = error(message, hint);
+        if (errorCode != null && !errorCode.isBlank()) {
+            o.addProperty("errorCode", errorCode);
+        }
         return o;
     }
 

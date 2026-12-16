@@ -271,7 +271,10 @@ public final class McpHttpServer {
 
             if ("DELETE".equalsIgnoreCase(method)) {
                 String sid = exchange.getRequestHeaders().getFirst("Mcp-Session-Id");
-                if (sid != null) sessions.remove(sid);
+                if (sid != null) {
+                    sessions.remove(sid);
+                    safetyGuard.revokeSessionLease(sid, "session_disconnected");
+                }
                 exchange.sendResponseHeaders(204, -1);
                 exchange.close();
                 return;
@@ -332,13 +335,17 @@ public final class McpHttpServer {
             }
 
             String sessionId = exchange.getRequestHeaders().getFirst("Mcp-Session-Id");
+            String leaseToken = exchange.getRequestHeaders().getFirst("X-Mcmcp-Lease-Token");
+            if (sessionId != null && !sessionId.isBlank()) {
+                sessions.computeIfPresent(sessionId, (k, v) -> System.currentTimeMillis());
+            }
 
             if (parsed.isJsonArray()) {
                 JsonArray batch = parsed.getAsJsonArray();
                 JsonArray responses = new JsonArray();
                 for (JsonElement item : batch) {
                     if (item.isJsonObject()) {
-                        RpcOutcome out = processRpc(item.getAsJsonObject(), sessionId);
+                        RpcOutcome out = processRpc(item.getAsJsonObject(), sessionId, leaseToken);
                         if (out.sessionId != null) sessionId = out.sessionId;
                         if (out.response != null) responses.add(out.response);
                     }
@@ -357,7 +364,7 @@ public final class McpHttpServer {
                 return;
             }
 
-            RpcOutcome outcome = processRpc(parsed.getAsJsonObject(), sessionId);
+            RpcOutcome outcome = processRpc(parsed.getAsJsonObject(), sessionId, leaseToken);
             if (outcome.response == null) {
                 exchange.sendResponseHeaders(202, -1);
                 exchange.close();
@@ -374,7 +381,57 @@ public final class McpHttpServer {
 
     private record RpcOutcome(JsonObject response, String sessionId) {}
 
-    private RpcOutcome processRpc(JsonObject req, String existingSessionId) {
+    public boolean hasSession(String sessionId) {
+        return sessionId != null && !sessionId.isBlank() && sessions.containsKey(sessionId);
+    }
+
+    /**
+     * Single centralized tool execution funnel used by BOTH direct tools/call and batch_call sub-calls.
+     * Enforces SafetyGuard centralized mutation authorization before invoking any tool handler.
+     */
+    public JsonElement invokeTool(String toolName, JsonObject args, SafetyGuard.InvocationContext ctx) {
+        McpTool tool = tools.get(toolName);
+        if (tool == null) {
+            List<String> suggestions = suggestToolNames(toolName, 3);
+            String hint = suggestions.isEmpty() ? "" : "Did you mean: " + String.join(", ", suggestions) + "?";
+            return JsonUtil.errorWithCode("UNKNOWN_TOOL", "Unknown tool: '" + toolName + "'.", hint);
+        }
+        JsonObject safeArgs = args != null ? args : new JsonObject();
+        SafetyGuard.InvocationContext baseCtx = ctx != null ? ctx : SafetyGuard.InvocationContext.EMPTY;
+        String effectiveToken = (baseCtx.leaseToken() != null && !baseCtx.leaseToken().isBlank())
+                ? baseCtx.leaseToken()
+                : JsonUtil.getString(safeArgs, "_leaseToken", "");
+        if (effectiveToken != null && effectiveToken.isBlank()) effectiveToken = null;
+        SafetyGuard.InvocationContext effectiveCtx = new SafetyGuard.InvocationContext(
+                baseCtx.sessionId(), effectiveToken, baseCtx.fromBatch()
+        );
+
+        SafetyGuard.AccessLevel accessLevel = tool.classifyAccess(safeArgs);
+        SafetyGuard.AuthDecision decision = safetyGuard.authorizeMutation(toolName, accessLevel, effectiveCtx);
+        if (!decision.allowed()) {
+            JsonObject err = JsonUtil.errorWithCode(decision.errorCode(), decision.errorMessage(), decision.hint());
+            err.addProperty("tool", toolName);
+            if (decision.fatalLeaseLoss()) {
+                err.addProperty("fatalLeaseLoss", true);
+            }
+            return err;
+        }
+
+        SafetyGuard.InvocationContext prevCtx = SafetyGuard.getCurrentContext();
+        long prevLeaseId = SafetyGuard.getCurrentLeaseId();
+        SafetyGuard.setCurrentContext(effectiveCtx, decision.leaseId());
+        try {
+            return tool.handler().apply(safeArgs);
+        } finally {
+            if (baseCtx.fromBatch()) {
+                SafetyGuard.setCurrentContext(prevCtx, prevLeaseId);
+            } else {
+                SafetyGuard.clearCurrentContext();
+            }
+        }
+    }
+
+    private RpcOutcome processRpc(JsonObject req, String existingSessionId, String leaseToken) {
         safetyGuard.recordRequest();
         JsonElement id = req.has("id") ? req.get("id") : null;
         String rpcMethod = JsonUtil.getString(req, "method", "");
@@ -455,7 +512,8 @@ public final class McpHttpServer {
                 JsonObject textBlock = new JsonObject();
                 textBlock.addProperty("type", "text");
                 try {
-                    JsonElement data = tool.handler().apply(args);
+                    SafetyGuard.InvocationContext invCtx = new SafetyGuard.InvocationContext(existingSessionId, leaseToken, false);
+                    JsonElement data = invokeTool(toolName, args, invCtx);
                     boolean toolError = isToolErrorPayload(data);
                     if (toolError && data.isJsonObject()) {
                         attachAutoHint(toolName, data.getAsJsonObject());
@@ -591,7 +649,14 @@ public final class McpHttpServer {
 
     private void pruneSessions() {
         long now = System.currentTimeMillis();
-        sessions.entrySet().removeIf(e -> (now - e.getValue()) > SESSION_TTL_MS);
+        List<String> removed = new ArrayList<>();
+        sessions.entrySet().removeIf(e -> {
+            if ((now - e.getValue()) > SESSION_TTL_MS) {
+                removed.add(e.getKey());
+                return true;
+            }
+            return false;
+        });
         while (sessions.size() >= MAX_SESSIONS) {
             String oldestKey = null;
             long oldestTs = Long.MAX_VALUE;
@@ -603,6 +668,10 @@ public final class McpHttpServer {
             }
             if (oldestKey == null) break;
             sessions.remove(oldestKey);
+            removed.add(oldestKey);
+        }
+        for (String sid : removed) {
+            safetyGuard.revokeSessionLease(sid, "session_pruned");
         }
     }
 
@@ -673,7 +742,7 @@ public final class McpHttpServer {
         headers.set("Access-Control-Allow-Origin", allowedOrigin);
         headers.set("Vary", "Origin");
         headers.set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-        headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-MCP-Token, Mcp-Session-Id");
+        headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-MCP-Token, Mcp-Session-Id, X-Mcmcp-Lease-Token");
         headers.set("Access-Control-Expose-Headers", "Mcp-Session-Id");
     }
 

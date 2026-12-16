@@ -33,18 +33,30 @@ public final class ActionRecorder {
         }
     }
 
+    private record ExportWriteResult(Path path, String error) {}
+
     private final HudContextScanner hudScanner;
+    private final Path exportDirOverride;
+    private final int maxSteps;
     private final List<RecordedStep> steps = new ArrayList<>();
     private volatile boolean recording = false;
     private volatile long startedAtMs = 0L;
     private volatile String sessionName = "recorded_flow";
+    private boolean truncated = false;
+    private int droppedSteps = 0;
 
     private String lastScreen = "none";
     private int lastHotbarSlot = -1;
     private Vec3 lastWaypoint = null;
 
     public ActionRecorder(HudContextScanner hudScanner) {
+        this(hudScanner, null, MAX_STEPS);
+    }
+
+    public ActionRecorder(HudContextScanner hudScanner, Path exportDirOverride, int maxSteps) {
         this.hudScanner = hudScanner;
+        this.exportDirOverride = exportDirOverride;
+        this.maxSteps = Math.max(1, maxSteps);
     }
 
     public void registerHooks() {
@@ -78,6 +90,8 @@ public final class ActionRecorder {
         steps.clear();
         sessionName = sanitizeFileName(name);
         startedAtMs = System.currentTimeMillis();
+        truncated = false;
+        droppedSteps = 0;
         lastScreen = "none";
         lastHotbarSlot = -1;
         lastWaypoint = null;
@@ -86,6 +100,7 @@ public final class ActionRecorder {
         res.addProperty("ok", true);
         res.addProperty("recording", true);
         res.addProperty("name", sessionName);
+        res.addProperty("maxSteps", maxSteps);
         return res;
     }
 
@@ -95,9 +110,13 @@ public final class ActionRecorder {
         JsonObject res = buildSummaryJson();
         res.addProperty("wasRecording", wasRecording);
         if (export && !steps.isEmpty()) {
-            Path saved = writeE2eSpec(sessionName);
-            if (saved != null) {
-                res.addProperty("exportedPath", saved.toAbsolutePath().toString());
+            ExportWriteResult writeRes = writeE2eSpec(sessionName, buildE2eSpec(sessionName));
+            if (writeRes.path() != null) {
+                res.addProperty("exportedPath", writeRes.path().toAbsolutePath().toString());
+            } else {
+                res.addProperty("ok", false);
+                res.addProperty("errorCode", "IO_ERROR");
+                res.addProperty("error", "Recording stopped, but failed to write E2E spec: " + writeRes.error());
             }
         }
         return res;
@@ -110,61 +129,91 @@ public final class ActionRecorder {
     public synchronized JsonObject exportE2e(String name) {
         String clean = sanitizeFileName(name);
         JsonObject spec = buildE2eSpec(clean);
-        Path saved = writeE2eSpec(clean);
+        ExportWriteResult writeRes = writeE2eSpec(clean, spec);
+        if (writeRes.path() == null) {
+            JsonObject err = JsonUtil.errorWithCode(
+                    "IO_ERROR",
+                    "Failed to write E2E spec '" + clean + "': " + writeRes.error(),
+                    "Check filesystem permissions and path availability for mcmcp_tests."
+            );
+            err.addProperty("name", clean);
+            err.addProperty("stepCount", steps.size());
+            err.addProperty("truncated", truncated);
+            err.addProperty("droppedSteps", droppedSteps);
+            err.add("spec", spec);
+            return err;
+        }
         JsonObject res = new JsonObject();
         res.addProperty("ok", true);
         res.addProperty("name", clean);
         res.addProperty("stepCount", steps.size());
-        if (saved != null) {
-            res.addProperty("exportedPath", saved.toAbsolutePath().toString());
-        }
+        res.addProperty("truncated", truncated);
+        res.addProperty("droppedSteps", droppedSteps);
+        res.addProperty("maxSteps", maxSteps);
+        res.addProperty("exportedPath", writeRes.path().toAbsolutePath().toString());
         res.add("spec", spec);
         return res;
     }
 
-    public void recordToolAction(String kind, JsonObject detail) {
-        if (!recording) return;
+    /**
+     * Hook for deterministic JUnit tests without a live Minecraft client.
+     */
+    public synchronized void addStepForTest(String kind, JsonObject detail) {
         addStep(kind, detail);
     }
 
     private synchronized void addStep(String kind, JsonObject detail) {
-        if (!recording || steps.size() >= MAX_STEPS) return;
+        if (!recording) return;
+        if (steps.size() >= maxSteps) {
+            truncated = true;
+            droppedSteps++;
+            return;
+        }
         long elapsed = Math.max(0L, System.currentTimeMillis() - startedAtMs);
-        steps.add(new RecordedStep(elapsed, kind, detail));
+        steps.add(new RecordedStep(elapsed, kind, detail != null ? detail : new JsonObject()));
     }
 
     private void onClientTick(Minecraft mc) {
         if (!recording) return;
         String screenNow = mc.screen != null ? mc.screen.getClass().getSimpleName() : "none";
-        if (!screenNow.equals(lastScreen)) {
-            JsonObject d = new JsonObject();
-            d.addProperty("from", lastScreen);
-            d.addProperty("to", screenNow);
-            if (mc.screen != null && mc.screen.getTitle() != null) {
-                d.addProperty("title", HudContextScanner.sanitizeText(mc.screen.getTitle().getString()));
-            }
-            lastScreen = screenNow;
-            addStep("screen_change", d);
-        }
+        String screenTitle = (mc.screen != null && mc.screen.getTitle() != null)
+                ? HudContextScanner.sanitizeText(mc.screen.getTitle().getString())
+                : null;
+        Integer slotNow = mc.player != null ? mc.player.getInventory().getSelectedSlot() : null;
+        Vec3 posNow = mc.player != null ? mc.player.position() : null;
 
-        if (mc.player != null) {
-            int slotNow = mc.player.getInventory().getSelectedSlot();
-            if (lastHotbarSlot != -1 && slotNow != lastHotbarSlot) {
+        synchronized (this) {
+            if (!recording) return;
+            if (!screenNow.equals(lastScreen)) {
                 JsonObject d = new JsonObject();
-                d.addProperty("fromSlot", lastHotbarSlot);
-                d.addProperty("toSlot", slotNow);
-                addStep("select_slot", d);
+                d.addProperty("from", lastScreen);
+                d.addProperty("to", screenNow);
+                if (screenTitle != null) {
+                    d.addProperty("title", screenTitle);
+                }
+                lastScreen = screenNow;
+                addStep("screen_change", d);
             }
-            lastHotbarSlot = slotNow;
 
-            Vec3 posNow = mc.player.position();
-            if (lastWaypoint == null || posNow.distanceToSqr(lastWaypoint) >= 4.0) {
-                JsonObject d = new JsonObject();
-                d.addProperty("x", JsonUtil.round3(posNow.x));
-                d.addProperty("y", JsonUtil.round3(posNow.y));
-                d.addProperty("z", JsonUtil.round3(posNow.z));
-                lastWaypoint = posNow;
-                addStep("waypoint", d);
+            if (slotNow != null) {
+                if (lastHotbarSlot != -1 && slotNow != lastHotbarSlot) {
+                    JsonObject d = new JsonObject();
+                    d.addProperty("fromSlot", lastHotbarSlot);
+                    d.addProperty("toSlot", slotNow);
+                    addStep("select_slot", d);
+                }
+                lastHotbarSlot = slotNow;
+            }
+
+            if (posNow != null) {
+                if (lastWaypoint == null || posNow.distanceToSqr(lastWaypoint) >= 4.0) {
+                    JsonObject d = new JsonObject();
+                    d.addProperty("x", JsonUtil.round3(posNow.x));
+                    d.addProperty("y", JsonUtil.round3(posNow.y));
+                    d.addProperty("z", JsonUtil.round3(posNow.z));
+                    lastWaypoint = posNow;
+                    addStep("waypoint", d);
+                }
             }
         }
     }
@@ -175,6 +224,9 @@ public final class ActionRecorder {
         res.addProperty("recording", recording);
         res.addProperty("name", sessionName);
         res.addProperty("stepCount", steps.size());
+        res.addProperty("maxSteps", maxSteps);
+        res.addProperty("truncated", truncated);
+        res.addProperty("droppedSteps", droppedSteps);
         JsonArray arr = new JsonArray();
         for (RecordedStep s : steps) {
             arr.add(s.toJson());
@@ -183,16 +235,20 @@ public final class ActionRecorder {
         return res;
     }
 
-    public JsonObject buildE2eSpec(String name) {
+    public synchronized JsonObject buildE2eSpec(String name) {
         JsonObject spec = new JsonObject();
         spec.addProperty("name", name);
         spec.addProperty("schemaVersion", 1);
+        spec.addProperty("specKind", "recorded_draft");
         spec.addProperty("screenshotOnFailure", true);
+        spec.addProperty("truncated", truncated);
+        spec.addProperty("droppedSteps", droppedSteps);
         JsonArray e2eSteps = new JsonArray();
+        JsonArray skippedUnknown = new JsonArray();
         for (RecordedStep s : steps) {
-            JsonObject step = new JsonObject();
             switch (s.kind()) {
                 case "select_slot" -> {
+                    JsonObject step = new JsonObject();
                     step.addProperty("tool", "interact_world");
                     JsonObject a = new JsonObject();
                     a.addProperty("action", "select_slot");
@@ -201,22 +257,41 @@ public final class ActionRecorder {
                     e2eSteps.add(step);
                 }
                 case "waypoint" -> {
-                    step.addProperty("tool", "move_to");
+                    JsonObject moveStep = new JsonObject();
+                    moveStep.addProperty("tool", "move_to");
                     JsonObject a = new JsonObject();
                     a.addProperty("x", JsonUtil.getDouble(s.detail(), "x", 0));
                     a.addProperty("y", JsonUtil.getDouble(s.detail(), "y", 0));
                     a.addProperty("z", JsonUtil.getDouble(s.detail(), "z", 0));
                     a.addProperty("pathfind", true);
-                    step.add("arguments", a);
-                    e2eSteps.add(step);
+                    moveStep.add("arguments", a);
+                    e2eSteps.add(moveStep);
+
+                    JsonObject waitStep = new JsonObject();
+                    waitStep.addProperty("tool", "wait_for");
+                    JsonObject wa = new JsonObject();
+                    wa.addProperty("event", "move_done");
+                    wa.addProperty("timeoutMs", 10000);
+                    waitStep.add("arguments", wa);
+                    e2eSteps.add(waitStep);
                 }
                 case "screen_change" -> {
+                    String from = JsonUtil.getString(s.detail(), "from", "none");
                     String to = JsonUtil.getString(s.detail(), "to", "none");
                     if (!"none".equals(to)) {
+                        JsonObject step = new JsonObject();
                         step.addProperty("tool", "wait_for");
                         JsonObject a = new JsonObject();
                         a.addProperty("event", "gui_open");
                         a.addProperty("filter", to);
+                        a.addProperty("timeoutMs", 4000);
+                        step.add("arguments", a);
+                        e2eSteps.add(step);
+                    } else if (!"none".equals(from)) {
+                        JsonObject step = new JsonObject();
+                        step.addProperty("tool", "wait_for");
+                        JsonObject a = new JsonObject();
+                        a.addProperty("event", "gui_close");
                         a.addProperty("timeoutMs", 4000);
                         step.add("arguments", a);
                         e2eSteps.add(step);
@@ -225,36 +300,46 @@ public final class ActionRecorder {
                 case "chat_received" -> {
                     String txt = JsonUtil.getString(s.detail(), "text", "");
                     if (!txt.isBlank()) {
+                        JsonObject step = new JsonObject();
                         step.addProperty("assertChatContains", txt.length() > 60 ? txt.substring(0, 60) : txt);
                         e2eSteps.add(step);
                     }
                 }
-                default -> {
-                    step.addProperty("recordedKind", s.kind());
-                    step.add("detail", s.detail());
-                    e2eSteps.add(step);
-                }
+                default -> skippedUnknown.add(s.toJson());
             }
         }
         spec.add("steps", e2eSteps);
+        if (!skippedUnknown.isEmpty()) {
+            spec.addProperty("skippedUnsupportedCount", skippedUnknown.size());
+        }
         return spec;
     }
 
-    private Path writeE2eSpec(String name) {
+    private ExportWriteResult writeE2eSpec(String name, JsonObject spec) {
         try {
-            Path dir = FabricLoader.getInstance().getConfigDir().resolve("mcmcp_tests");
+            Path dir = (exportDirOverride != null
+                    ? exportDirOverride
+                    : FabricLoader.getInstance().getConfigDir().resolve("mcmcp_tests"))
+                    .toAbsolutePath().normalize();
             Files.createDirectories(dir);
-            Path file = dir.resolve(name + ".json");
-            Files.writeString(file, JsonUtil.PRETTY_GSON.toJson(buildE2eSpec(name)), StandardCharsets.UTF_8);
-            return file;
-        } catch (Throwable ignored) {
-            return null;
+            Path file = dir.resolve(name + ".json").toAbsolutePath().normalize();
+            if (!file.startsWith(dir)) {
+                return new ExportWriteResult(null, "Refusing to write outside mcmcp_tests directory");
+            }
+            Files.writeString(file, JsonUtil.PRETTY_GSON.toJson(spec), StandardCharsets.UTF_8);
+            return new ExportWriteResult(file, null);
+        } catch (Throwable t) {
+            String msg = t.getMessage() != null ? t.getMessage() : t.getClass().getSimpleName();
+            return new ExportWriteResult(null, msg);
         }
     }
 
     private static String sanitizeFileName(String raw) {
         if (raw == null || raw.isBlank()) return "recorded_flow";
-        String clean = raw.trim().replaceAll("[^a-zA-Z0-9._-]", "_");
+        String clean = raw.trim()
+                .replaceAll("[^a-zA-Z0-9._-]", "_")
+                .replace("..", "_")
+                .replaceAll("^\\.+", "");
         return clean.isEmpty() ? "recorded_flow" : clean;
     }
 }

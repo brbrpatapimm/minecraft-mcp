@@ -4,6 +4,7 @@ import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.mojang.blaze3d.platform.NativeImage;
 import dev.mcmcp.config.McpConfig;
+import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.MainThreadDispatcher;
 import dev.mcmcp.core.SafetyGuard;
 import dev.mcmcp.mixin.MinecraftMixin;
@@ -39,33 +40,118 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 
 public final class ActionSimulator {
-    private static final ConcurrentHashMap<String, AtomicInteger> VIRTUAL_HELD_KEYS = new ConcurrentHashMap<>();
-    private static final ConcurrentHashMap<String, AtomicInteger> VIRTUAL_CLICKS = new ConcurrentHashMap<>();
-
+    private static final int MOVE_HISTORY_CAPACITY = 16;
     private static final float MAX_YAW_TURN_PER_TICK = 25.0f;
+    private static final int ROLLING_SEGMENT_STEP = 24;
+    private static final int MAX_ROLLING_REPLANS = 16;
+    private static final int STUCK_CHECK_TICKS = 40;
+    private static final double STUCK_MIN_MOVEMENT = 0.25;
+
+    private static final class HeldKeyEntry {
+        final AtomicInteger remainingTicks;
+        final long ownerLeaseId;
+
+        HeldKeyEntry(int ticks, long ownerLeaseId) {
+            this.remainingTicks = new AtomicInteger(ticks);
+            this.ownerLeaseId = ownerLeaseId;
+        }
+    }
+
+    private static final class ClickEntry {
+        final AtomicInteger clicks;
+        volatile long ownerLeaseId;
+
+        ClickEntry(int initialClicks, long ownerLeaseId) {
+            this.clicks = new AtomicInteger(initialClicks);
+            this.ownerLeaseId = ownerLeaseId;
+        }
+    }
+
+    public record MoveTerminal(
+            long moveId,
+            String state,
+            long finishedAtMs,
+            double targetX,
+            double targetY,
+            double targetZ,
+            double finalX,
+            double finalY,
+            double finalZ,
+            double distanceToTarget,
+            int remainingTicks
+    ) {
+        public boolean arrived() {
+            return "arrived".equals(state);
+        }
+
+        public JsonObject toJson() {
+            JsonObject o = new JsonObject();
+            o.addProperty("moveId", moveId);
+            o.addProperty("moveState", state);
+            o.addProperty("arrived", arrived());
+            o.addProperty("finishedAtMs", finishedAtMs);
+            o.addProperty("targetX", JsonUtil.round3(targetX));
+            o.addProperty("targetY", JsonUtil.round3(targetY));
+            o.addProperty("targetZ", JsonUtil.round3(targetZ));
+            if (!Double.isNaN(finalX)) {
+                o.addProperty("finalX", JsonUtil.round3(finalX));
+                o.addProperty("finalY", JsonUtil.round3(finalY));
+                o.addProperty("finalZ", JsonUtil.round3(finalZ));
+            }
+            if (!Double.isNaN(distanceToTarget)) {
+                o.addProperty("distanceToTarget", JsonUtil.round3(distanceToTarget));
+            }
+            o.addProperty("remainingTicks", remainingTicks);
+            return o;
+        }
+    }
 
     private record MoveGoal(
+            long moveId,
+            long ownerLeaseId,
             double x, double y, double z,
             double tolerance, int remainingTicks,
             boolean sprint, boolean autoJump,
+            boolean pathfind,
+            int replanCount,
+            int stuckTicks,
+            double lastCheckX,
+            double lastCheckZ,
             List<LocalPathfinder.NodePos> waypoints,
-            int waypointIndex
+            int waypointIndex,
+            CompletableFuture<MoveTerminal> terminalFuture
     ) {}
+
+    private static final ConcurrentHashMap<String, HeldKeyEntry> VIRTUAL_HELD_KEYS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, ClickEntry> VIRTUAL_CLICKS = new ConcurrentHashMap<>();
 
     private final McpConfig config;
     private final MainThreadDispatcher dispatcher;
     private final SafetyGuard safetyGuard;
+    private final Object moveLock = new Object();
+    private final AtomicLong nextMoveId = new AtomicLong(1L);
+    private final Map<Long, MoveTerminal> moveHistory = new LinkedHashMap<>(MOVE_HISTORY_CAPACITY + 1, 0.75f, false) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<Long, MoveTerminal> eldest) {
+            return size() > MOVE_HISTORY_CAPACITY;
+        }
+    };
     private volatile HudContextScanner hudScanner = null;
     private volatile MoveGoal activeMoveGoal = null;
+    private volatile MoveTerminal lastMoveTerminal = null;
     private volatile String lastMoveStatus = "idle";
 
     public void setHudScanner(HudContextScanner hudScanner) {
@@ -83,6 +169,7 @@ public final class ActionSimulator {
         this.dispatcher = dispatcher;
         this.safetyGuard = safetyGuard;
         this.safetyGuard.registerStopHook(this::emergencyReleaseAll);
+        this.safetyGuard.registerLeaseExpiryHook(this::releaseLeaseOwned);
     }
 
     public void registerHooks() {
@@ -91,31 +178,69 @@ public final class ActionSimulator {
 
     public static boolean isVirtualKeyDown(String keyMappingName) {
         if (keyMappingName == null) return false;
-        AtomicInteger ticks = VIRTUAL_HELD_KEYS.get(keyMappingName);
-        return ticks != null && ticks.get() != 0;
+        HeldKeyEntry entry = VIRTUAL_HELD_KEYS.get(keyMappingName);
+        return entry != null && entry.remainingTicks.get() != 0;
     }
 
     public static boolean consumeVirtualClick(String keyMappingName) {
         if (keyMappingName == null) return false;
-        AtomicInteger clicks = VIRTUAL_CLICKS.get(keyMappingName);
-        if (clicks == null) return false;
+        ClickEntry entry = VIRTUAL_CLICKS.get(keyMappingName);
+        if (entry == null) return false;
         while (true) {
-            int cur = clicks.get();
+            int cur = entry.clicks.get();
             if (cur <= 0) return false;
-            if (clicks.compareAndSet(cur, cur - 1)) {
+            if (entry.clicks.compareAndSet(cur, cur - 1)) {
                 return true;
             }
         }
     }
 
+    public static void clearAllVirtualInputsForTest() {
+        VIRTUAL_HELD_KEYS.clear();
+        VIRTUAL_CLICKS.clear();
+    }
+
     public void emergencyReleaseAll() {
         VIRTUAL_HELD_KEYS.clear();
         VIRTUAL_CLICKS.clear();
-        activeMoveGoal = null;
-        lastMoveStatus = "stopped_by_kill_switch";
+        synchronized (moveLock) {
+            if (activeMoveGoal != null) {
+                completeGoalLocked(activeMoveGoal, "stopped_by_kill_switch", Double.NaN, Double.NaN, Double.NaN, Double.NaN);
+            } else {
+                lastMoveStatus = "stopped_by_kill_switch";
+            }
+        }
+    }
+
+    /**
+     * Releases ONLY virtual keys, pending clicks, and active movement owned by an expired/revoked lease.
+     * Non-leased (ownerLeaseId == 0) or other-lease inputs are preserved.
+     */
+    public void releaseLeaseOwned(long expiredLeaseId) {
+        if (expiredLeaseId <= 0L) return;
+        VIRTUAL_HELD_KEYS.entrySet().removeIf(e -> e.getValue().ownerLeaseId == expiredLeaseId);
+        VIRTUAL_CLICKS.entrySet().removeIf(e -> e.getValue().ownerLeaseId == expiredLeaseId);
+        synchronized (moveLock) {
+            if (activeMoveGoal != null && activeMoveGoal.ownerLeaseId() == expiredLeaseId) {
+                completeGoalLocked(activeMoveGoal, "lease_expired", Double.NaN, Double.NaN, Double.NaN, Double.NaN);
+                releaseMovementKeysForLease(expiredLeaseId);
+            }
+        }
+    }
+
+    private void releaseMovementKeysForLease(long leaseId) {
+        for (String k : List.of("key.forward", "key.sprint", "key.jump")) {
+            if (leaseId <= 0L) {
+                VIRTUAL_HELD_KEYS.remove(k);
+            } else {
+                VIRTUAL_HELD_KEYS.computeIfPresent(k, (key, entry) -> entry.ownerLeaseId == leaseId ? null : entry);
+            }
+        }
     }
 
     private void onClientTick(Minecraft mc) {
+        safetyGuard.checkLeaseExpiry();
+
         if (safetyGuard.isKillSwitchActive()) {
             if (!VIRTUAL_HELD_KEYS.isEmpty() || activeMoveGoal != null) {
                 emergencyReleaseAll();
@@ -123,28 +248,96 @@ public final class ActionSimulator {
             return;
         }
 
-        // Decrement timed key holds (negative means indefinite until released)
-        VIRTUAL_HELD_KEYS.forEach((key, counter) -> {
-            int val = counter.get();
-            if (val > 0) {
-                int next = counter.decrementAndGet();
-                if (next <= 0) {
-                    VIRTUAL_HELD_KEYS.remove(key, counter);
-                }
-            }
-        });
+        tickKeyTimers();
 
-        // Tick moveTo goal if active
-        MoveGoal goal = activeMoveGoal;
+        MoveGoal goal;
+        synchronized (moveLock) {
+            goal = activeMoveGoal;
+        }
         if (goal != null) {
             tickMoveGoal(mc, goal);
         }
     }
 
+    /**
+     * Deterministic tick hook for unit tests without a live Minecraft client.
+     */
+    public void tickWatchdogAndKeysForTest() {
+        safetyGuard.checkLeaseExpiry();
+        if (safetyGuard.isKillSwitchActive()) {
+            emergencyReleaseAll();
+            return;
+        }
+        tickKeyTimers();
+    }
+
+    /**
+     * Deterministic movement tick for unit tests without a live Minecraft client.
+     */
+    public void tickMoveStepForTest(double playerX, double playerY, double playerZ) {
+        safetyGuard.checkLeaseExpiry();
+        if (safetyGuard.isKillSwitchActive()) {
+            emergencyReleaseAll();
+            return;
+        }
+        MoveGoal goal;
+        synchronized (moveLock) {
+            goal = activeMoveGoal;
+        }
+        if (goal == null) return;
+        double finalDist = Math.hypot(goal.x() - playerX, goal.z() - playerZ);
+        synchronized (moveLock) {
+            if (activeMoveGoal == null || activeMoveGoal.moveId() != goal.moveId()) {
+                return;
+            }
+            if (finalDist <= goal.tolerance()) {
+                completeGoalLocked(goal, "arrived", playerX, playerY, playerZ, finalDist);
+                releaseMovementKeysForLease(goal.ownerLeaseId());
+                return;
+            }
+            if (goal.remainingTicks() <= 1) {
+                completeGoalLocked(goal, "timeout", playerX, playerY, playerZ, finalDist);
+                releaseMovementKeysForLease(goal.ownerLeaseId());
+                return;
+            }
+            VIRTUAL_HELD_KEYS.put("key.forward", new HeldKeyEntry(2, goal.ownerLeaseId()));
+            if (goal.sprint()) {
+                VIRTUAL_HELD_KEYS.put("key.sprint", new HeldKeyEntry(2, goal.ownerLeaseId()));
+            }
+            activeMoveGoal = new MoveGoal(
+                    goal.moveId(), goal.ownerLeaseId(),
+                    goal.x(), goal.y(), goal.z(),
+                    goal.tolerance(), goal.remainingTicks() - 1,
+                    goal.sprint(), goal.autoJump(),
+                    goal.pathfind(), goal.replanCount(),
+                    goal.stuckTicks(), goal.lastCheckX(), goal.lastCheckZ(),
+                    goal.waypoints(), goal.waypointIndex(),
+                    goal.terminalFuture()
+            );
+        }
+    }
+
+    private void tickKeyTimers() {
+        VIRTUAL_HELD_KEYS.forEach((key, entry) -> {
+            int val = entry.remainingTicks.get();
+            if (val > 0) {
+                int next = entry.remainingTicks.decrementAndGet();
+                if (next <= 0) {
+                    VIRTUAL_HELD_KEYS.remove(key, entry);
+                }
+            }
+        });
+    }
+
     private void tickMoveGoal(Minecraft mc, MoveGoal goal) {
         LocalPlayer player = mc.player;
         if (player == null || mc.level == null) {
-            stopMoveGoal("aborted_no_player");
+            synchronized (moveLock) {
+                if (activeMoveGoal != null && activeMoveGoal.moveId() == goal.moveId()) {
+                    completeGoalLocked(goal, "aborted_no_player", Double.NaN, Double.NaN, Double.NaN, Double.NaN);
+                    releaseMovementKeysForLease(goal.ownerLeaseId());
+                }
+            }
             return;
         }
         int wpIdx = goal.waypointIndex();
@@ -165,49 +358,161 @@ public final class ActionSimulator {
             targetZ = wp.z() + 0.5;
         }
 
-        double finalDist = Math.hypot(goal.x() - player.getX(), goal.z() - player.getZ());
+        double px = player.getX();
+        double py = player.getY();
+        double pz = player.getZ();
+        double finalDist = Math.hypot(goal.x() - px, goal.z() - pz);
         if (finalDist <= goal.tolerance() && (wps == null || wpIdx >= wps.size() - 1)) {
-            stopMoveGoal("arrived");
+            synchronized (moveLock) {
+                if (activeMoveGoal != null && activeMoveGoal.moveId() == goal.moveId()) {
+                    completeGoalLocked(goal, "arrived", px, py, pz, finalDist);
+                    releaseMovementKeysForLease(goal.ownerLeaseId());
+                }
+            }
             return;
         }
         if (goal.remainingTicks() <= 1) {
-            stopMoveGoal("timeout");
+            synchronized (moveLock) {
+                if (activeMoveGoal != null && activeMoveGoal.moveId() == goal.moveId()) {
+                    completeGoalLocked(goal, "timeout", px, py, pz, finalDist);
+                    releaseMovementKeysForLease(goal.ownerLeaseId());
+                }
+            }
             return;
         }
 
-        double dx = targetX - player.getX();
-        double dz = targetZ - player.getZ();
+        int nextStuckTicks = goal.stuckTicks() + 1;
+        double checkX = Double.isNaN(goal.lastCheckX()) ? px : goal.lastCheckX();
+        double checkZ = Double.isNaN(goal.lastCheckZ()) ? pz : goal.lastCheckZ();
+        if (nextStuckTicks >= STUCK_CHECK_TICKS) {
+            double progress = Math.hypot(px - checkX, pz - checkZ);
+            if (progress < STUCK_MIN_MOVEMENT && finalDist > goal.tolerance()) {
+                synchronized (moveLock) {
+                    if (activeMoveGoal != null && activeMoveGoal.moveId() == goal.moveId()) {
+                        completeGoalLocked(goal, "stuck", px, py, pz, finalDist);
+                        releaseMovementKeysForLease(goal.ownerLeaseId());
+                    }
+                }
+                return;
+            }
+            nextStuckTicks = 0;
+            checkX = px;
+            checkZ = pz;
+        }
+
+        int nextReplanCount = goal.replanCount();
+        if (goal.pathfind() && wps != null && wpIdx >= wps.size() - 1 && finalDist > goal.tolerance()) {
+            double segEndDist = Math.hypot(targetX - px, targetZ - pz);
+            if (segEndDist <= 1.5 && nextReplanCount < MAX_ROLLING_REPLANS) {
+                int gx = (int) Math.floor(goal.x());
+                int gy = (int) Math.floor(goal.y());
+                int gz = (int) Math.floor(goal.z());
+                LocalPathfinder.GridAccess grid = WorldScanner.createLevelGrid(mc.level);
+                LocalPathfinder.NodePos finalNode = new LocalPathfinder.NodePos(gx, gy, gz);
+                if (mc.level.hasChunk(gx >> 4, gz >> 4) && LocalPathfinder.isGoalBlocked(grid, finalNode)) {
+                    synchronized (moveLock) {
+                        if (activeMoveGoal != null && activeMoveGoal.moveId() == goal.moveId()) {
+                            completeGoalLocked(goal, "goal_blocked", px, py, pz, finalDist);
+                            releaseMovementKeysForLease(goal.ownerLeaseId());
+                        }
+                    }
+                    return;
+                }
+                BlockPos curBp = player.blockPosition();
+                LocalPathfinder.PathResult nextSeg = LocalPathfinder.findRollingSegment(
+                        grid,
+                        new LocalPathfinder.NodePos(curBp.getX(), curBp.getY(), curBp.getZ()),
+                        finalNode,
+                        ROLLING_SEGMENT_STEP,
+                        32,
+                        2000
+                );
+                if ("goal_blocked".equals(nextSeg.reason())) {
+                    synchronized (moveLock) {
+                        if (activeMoveGoal != null && activeMoveGoal.moveId() == goal.moveId()) {
+                            completeGoalLocked(goal, "goal_blocked", px, py, pz, finalDist);
+                            releaseMovementKeysForLease(goal.ownerLeaseId());
+                        }
+                    }
+                    return;
+                }
+                if (!nextSeg.waypoints().isEmpty()) {
+                    wps = new ArrayList<>(nextSeg.waypoints());
+                    wpIdx = 0;
+                    nextReplanCount++;
+                    LocalPathfinder.NodePos wp = wps.get(0);
+                    targetX = wp.x() + 0.5;
+                    targetY = wp.y();
+                    targetZ = wp.z() + 0.5;
+                } else if (finalDist <= 32.0) {
+                    synchronized (moveLock) {
+                        if (activeMoveGoal != null && activeMoveGoal.moveId() == goal.moveId()) {
+                            completeGoalLocked(goal, "path_blocked", px, py, pz, finalDist);
+                            releaseMovementKeysForLease(goal.ownerLeaseId());
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+
+        double dx = targetX - px;
+        double dz = targetZ - pz;
         float desiredYaw = (float) (Mth.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0f;
         float smoothYaw = stepAngleToward(player.getYRot(), desiredYaw, MAX_YAW_TURN_PER_TICK);
         player.setYRot(smoothYaw);
         player.setYHeadRot(smoothYaw);
 
-        VIRTUAL_HELD_KEYS.put("key.forward", new AtomicInteger(2));
-        if (goal.sprint()) {
-            VIRTUAL_HELD_KEYS.put("key.sprint", new AtomicInteger(2));
-        }
-        boolean needStepUp = targetY > player.getY() + 0.45;
-        if (goal.autoJump() && (player.horizontalCollision || needStepUp) && player.onGround()) {
-            VIRTUAL_HELD_KEYS.put("key.jump", new AtomicInteger(2));
-        }
+        synchronized (moveLock) {
+            if (activeMoveGoal == null || activeMoveGoal.moveId() != goal.moveId()) {
+                return;
+            }
+            long ownerLease = goal.ownerLeaseId();
+            VIRTUAL_HELD_KEYS.put("key.forward", new HeldKeyEntry(2, ownerLease));
+            if (goal.sprint()) {
+                VIRTUAL_HELD_KEYS.put("key.sprint", new HeldKeyEntry(2, ownerLease));
+            }
+            boolean needStepUp = targetY > py + 0.45;
+            if (goal.autoJump() && (player.horizontalCollision || needStepUp) && player.onGround()) {
+                VIRTUAL_HELD_KEYS.put("key.jump", new HeldKeyEntry(2, ownerLease));
+            }
 
-        activeMoveGoal = new MoveGoal(
-                goal.x(), goal.y(), goal.z(),
-                goal.tolerance(),
-                goal.remainingTicks() - 1,
-                goal.sprint(),
-                goal.autoJump(),
-                wps,
-                wpIdx
-        );
+            activeMoveGoal = new MoveGoal(
+                    goal.moveId(),
+                    ownerLease,
+                    goal.x(), goal.y(), goal.z(),
+                    goal.tolerance(),
+                    goal.remainingTicks() - 1,
+                    goal.sprint(),
+                    goal.autoJump(),
+                    goal.pathfind(),
+                    nextReplanCount,
+                    nextStuckTicks,
+                    checkX,
+                    checkZ,
+                    wps,
+                    wpIdx,
+                    goal.terminalFuture()
+            );
+        }
     }
 
-    private void stopMoveGoal(String status) {
+    private MoveTerminal completeGoalLocked(MoveGoal goal, String state, double fx, double fy, double fz, double dist) {
         activeMoveGoal = null;
-        lastMoveStatus = status;
-        VIRTUAL_HELD_KEYS.remove("key.forward");
-        VIRTUAL_HELD_KEYS.remove("key.sprint");
-        VIRTUAL_HELD_KEYS.remove("key.jump");
+        lastMoveStatus = state;
+        MoveTerminal terminal = new MoveTerminal(
+                goal.moveId(),
+                state,
+                System.currentTimeMillis(),
+                goal.x(), goal.y(), goal.z(),
+                fx, fy, fz,
+                dist,
+                Math.max(0, goal.remainingTicks())
+        );
+        lastMoveTerminal = terminal;
+        moveHistory.put(goal.moveId(), terminal);
+        goal.terminalFuture().complete(terminal);
+        return terminal;
     }
 
     private void assertAllowed() {
@@ -222,17 +527,32 @@ public final class ActionSimulator {
     public JsonObject getActiveState() {
         JsonObject o = new JsonObject();
         o.addProperty("allowInputSimulation", config.allowInputSimulation);
-        o.addProperty("moveStatus", lastMoveStatus);
-        if (activeMoveGoal != null) {
+        MoveGoal goal;
+        MoveTerminal lastTerm;
+        String status;
+        synchronized (moveLock) {
+            goal = activeMoveGoal;
+            lastTerm = lastMoveTerminal;
+            status = lastMoveStatus;
+        }
+        o.addProperty("moveStatus", status);
+        if (goal != null) {
             JsonObject mg = new JsonObject();
-            mg.addProperty("x", activeMoveGoal.x());
-            mg.addProperty("y", activeMoveGoal.y());
-            mg.addProperty("z", activeMoveGoal.z());
-            mg.addProperty("remainingTicks", activeMoveGoal.remainingTicks());
+            mg.addProperty("moveId", goal.moveId());
+            if (goal.ownerLeaseId() > 0L) {
+                mg.addProperty("ownerLeaseId", goal.ownerLeaseId());
+            }
+            mg.addProperty("x", goal.x());
+            mg.addProperty("y", goal.y());
+            mg.addProperty("z", goal.z());
+            mg.addProperty("remainingTicks", goal.remainingTicks());
             o.add("activeMoveGoal", mg);
         }
+        if (lastTerm != null) {
+            o.add("lastMoveTerminal", lastTerm.toJson());
+        }
         JsonObject held = new JsonObject();
-        VIRTUAL_HELD_KEYS.forEach((k, v) -> held.addProperty(k, v.get()));
+        VIRTUAL_HELD_KEYS.forEach((k, v) -> held.addProperty(k, v.remainingTicks.get()));
         o.add("heldKeys", held);
         return o;
     }
@@ -280,11 +600,12 @@ public final class ActionSimulator {
 
     public JsonObject controlKey(String action, String keyAlias, int durationTicks) {
         assertAllowed();
+        long ownerLeaseId = SafetyGuard.getCurrentLeaseId();
         String act = action == null ? "hold" : action.toLowerCase(Locale.ROOT);
         if ("release_all".equals(act)) {
             VIRTUAL_HELD_KEYS.clear();
             VIRTUAL_CLICKS.clear();
-            activeMoveGoal = null;
+            stopMoveGoal("cancelled");
             JsonObject res = new JsonObject();
             res.addProperty("ok", true);
             res.addProperty("action", "release_all");
@@ -295,11 +616,13 @@ public final class ActionSimulator {
         switch (act) {
             case "hold" -> {
                 int ticks = durationTicks == 0 ? 20 : durationTicks; // < 0 means indefinite
-                VIRTUAL_HELD_KEYS.put(mappingName, new AtomicInteger(ticks));
+                VIRTUAL_HELD_KEYS.put(mappingName, new HeldKeyEntry(ticks, ownerLeaseId));
             }
             case "tap", "click", "press" -> {
-                VIRTUAL_CLICKS.computeIfAbsent(mappingName, k -> new AtomicInteger(0)).incrementAndGet();
-                VIRTUAL_HELD_KEYS.put(mappingName, new AtomicInteger(Math.max(1, Math.min(durationTicks <= 0 ? 2 : durationTicks, 20))));
+                ClickEntry clickEntry = VIRTUAL_CLICKS.computeIfAbsent(mappingName, k -> new ClickEntry(0, ownerLeaseId));
+                clickEntry.ownerLeaseId = ownerLeaseId;
+                clickEntry.clicks.incrementAndGet();
+                VIRTUAL_HELD_KEYS.put(mappingName, new HeldKeyEntry(Math.max(1, Math.min(durationTicks <= 0 ? 2 : durationTicks, 20)), ownerLeaseId));
             }
             case "release" -> {
                 VIRTUAL_HELD_KEYS.remove(mappingName);
@@ -313,6 +636,9 @@ public final class ActionSimulator {
         res.addProperty("action", act);
         res.addProperty("keyMapping", mappingName);
         res.addProperty("durationTicks", durationTicks);
+        if (ownerLeaseId > 0L) {
+            res.addProperty("ownerLeaseId", ownerLeaseId);
+        }
         return res;
     }
 
@@ -323,39 +649,99 @@ public final class ActionSimulator {
     public JsonObject moveTo(double x, double y, double z, double tolerance, int maxTicks, boolean sprint, boolean autoJump, boolean cancel, boolean pathfind) {
         assertAllowed();
         if (cancel) {
-            stopMoveGoal("cancelled");
+            MoveTerminal cancelled = stopMoveGoal("cancelled");
             JsonObject res = new JsonObject();
             res.addProperty("ok", true);
             res.addProperty("status", "cancelled");
+            if (cancelled != null) {
+                res.addProperty("moveId", cancelled.moveId());
+                res.add("terminal", cancelled.toJson());
+            }
             return res;
         }
-        int safeTicks = Math.max(10, Math.min(maxTicks <= 0 ? 200 : maxTicks, 2400));
         double safeTol = Math.max(0.25, tolerance <= 0 ? 1.0 : tolerance);
 
+        record PlanSnapshot(LocalPathfinder.PathResult pathResult, double startDist, boolean goalBlocked, double startX, double startZ) {}
         List<LocalPathfinder.NodePos> waypoints = null;
         LocalPathfinder.PathResult pathRes = null;
+        double startDist = 0.0;
+        double initX = Double.NaN;
+        double initZ = Double.NaN;
+
         if (pathfind) {
-            pathRes = dispatcher.call(() -> {
+            PlanSnapshot snap = dispatcher.call(() -> {
                 Minecraft mc = Minecraft.getInstance();
                 if (mc.level == null || mc.player == null) {
-                    return new LocalPathfinder.PathResult(false, List.of(), 0, "not_in_world");
+                    return new PlanSnapshot(new LocalPathfinder.PathResult(false, List.of(), 0, "not_in_world"), 0.0, false, Double.NaN, Double.NaN);
                 }
+                double sx = mc.player.getX();
+                double sz = mc.player.getZ();
+                double dist = Math.hypot(x - sx, z - sz);
                 BlockPos startBp = mc.player.blockPosition();
+                int gx = (int) Math.floor(x);
+                int gy = (int) Math.floor(y);
+                int gz = (int) Math.floor(z);
+                LocalPathfinder.GridAccess grid = WorldScanner.createLevelGrid(mc.level);
                 LocalPathfinder.NodePos start = new LocalPathfinder.NodePos(startBp.getX(), startBp.getY(), startBp.getZ());
-                LocalPathfinder.NodePos goal = new LocalPathfinder.NodePos((int) Math.floor(x), (int) Math.floor(y), (int) Math.floor(z));
-                return LocalPathfinder.findPath(WorldScanner.createLevelGrid(mc.level), start, goal, 32, 2000);
+                LocalPathfinder.NodePos goal = new LocalPathfinder.NodePos(gx, gy, gz);
+                if (dist > safeTol && mc.level.hasChunk(gx >> 4, gz >> 4) && LocalPathfinder.isGoalBlocked(grid, goal)) {
+                    return new PlanSnapshot(new LocalPathfinder.PathResult(false, List.of(), 0, "goal_blocked"), dist, true, sx, sz);
+                }
+                LocalPathfinder.PathResult pr = LocalPathfinder.findRollingSegment(grid, start, goal, ROLLING_SEGMENT_STEP, 32, 2000);
+                return new PlanSnapshot(pr, dist, "goal_blocked".equals(pr.reason()), sx, sz);
             });
+            pathRes = snap.pathResult();
+            startDist = snap.startDist();
+            initX = snap.startX();
+            initZ = snap.startZ();
+            if (snap.goalBlocked()) {
+                JsonObject err = JsonUtil.errorWithCode(
+                        "GOAL_BLOCKED",
+                        "Target (" + (int) Math.floor(x) + ", " + (int) Math.floor(y) + ", " + (int) Math.floor(z) + ") is blocked by solid or hazardous blocks.",
+                        "Choose an open walkable coordinate or inspect nearby terrain via local_map / get_block_at."
+                );
+                err.addProperty("pathFound", false);
+                err.addProperty("pathReason", "goal_blocked");
+                return err;
+            }
             if (pathRes.waypoints() != null && !pathRes.waypoints().isEmpty()) {
                 waypoints = new ArrayList<>(pathRes.waypoints());
             }
         }
 
-        activeMoveGoal = new MoveGoal(x, y, z, safeTol, safeTicks, sprint, autoJump, waypoints, 0);
-        lastMoveStatus = "moving";
+        int defaultTicks = startDist > 32.0 ? Math.min(1200, Math.max(200, (int) Math.ceil(startDist * 8.0))) : 200;
+        int safeTicks = Math.max(10, Math.min(maxTicks <= 0 ? defaultTicks : maxTicks, 2400));
+
+        long moveId = nextMoveId.getAndIncrement();
+        long ownerLeaseId = SafetyGuard.getCurrentLeaseId();
+        MoveTerminal superseded = null;
+        long supersededLeaseId = 0L;
+        synchronized (moveLock) {
+            if (activeMoveGoal != null) {
+                supersededLeaseId = activeMoveGoal.ownerLeaseId();
+                superseded = completeGoalLocked(activeMoveGoal, "superseded", Double.NaN, Double.NaN, Double.NaN, Double.NaN);
+            }
+            CompletableFuture<MoveTerminal> terminalFuture = new CompletableFuture<>();
+            activeMoveGoal = new MoveGoal(
+                    moveId, ownerLeaseId, x, y, z, safeTol, safeTicks, sprint, autoJump,
+                    pathfind, 0, 0, initX, initZ, waypoints, 0, terminalFuture
+            );
+            lastMoveStatus = "moving";
+        }
+        if (superseded != null) {
+            releaseMovementKeysForLease(supersededLeaseId);
+        }
 
         JsonObject res = new JsonObject();
         res.addProperty("ok", true);
         res.addProperty("status", "moving");
+        res.addProperty("moveId", moveId);
+        if (ownerLeaseId > 0L) {
+            res.addProperty("ownerLeaseId", ownerLeaseId);
+        }
+        if (superseded != null) {
+            res.addProperty("supersededMoveId", superseded.moveId());
+        }
         res.addProperty("targetX", x);
         res.addProperty("targetY", y);
         res.addProperty("targetZ", z);
@@ -368,6 +754,124 @@ public final class ActionSimulator {
             res.addProperty("waypointCount", pathRes.waypoints().size());
             res.addProperty("expandedNodes", pathRes.expandedNodes());
         }
+        return res;
+    }
+
+    private MoveTerminal stopMoveGoal(String reason) {
+        MoveTerminal terminal = null;
+        long leaseToRelease = 0L;
+        synchronized (moveLock) {
+            if (activeMoveGoal != null) {
+                leaseToRelease = activeMoveGoal.ownerLeaseId();
+                terminal = completeGoalLocked(activeMoveGoal, reason, Double.NaN, Double.NaN, Double.NaN, Double.NaN);
+            } else {
+                lastMoveStatus = reason;
+            }
+        }
+        releaseMovementKeysForLease(leaseToRelease);
+        return terminal;
+    }
+
+    public MoveTerminal getMoveTerminal(long moveId) {
+        synchronized (moveLock) {
+            return moveHistory.get(moveId);
+        }
+    }
+
+    public JsonObject awaitMoveTerminal(Long requestedMoveId, int timeoutMs, long t0, BooleanSupplier killSwitchActive) {
+        if (killSwitchActive != null && killSwitchActive.getAsBoolean()) {
+            return buildMoveAborted(t0);
+        }
+        CompletableFuture<MoveTerminal> waitFuture = null;
+        MoveTerminal alreadyDone = null;
+        synchronized (moveLock) {
+            if (requestedMoveId != null) {
+                alreadyDone = moveHistory.get(requestedMoveId);
+                if (alreadyDone == null) {
+                    if (activeMoveGoal != null && activeMoveGoal.moveId() == requestedMoveId) {
+                        waitFuture = activeMoveGoal.terminalFuture();
+                    } else {
+                        return JsonUtil.errorWithCode("MOVE_ID_NOT_FOUND", "Unknown or evicted moveId: " + requestedMoveId);
+                    }
+                }
+            } else {
+                if (activeMoveGoal != null) {
+                    waitFuture = activeMoveGoal.terminalFuture();
+                } else if (lastMoveTerminal != null) {
+                    alreadyDone = lastMoveTerminal;
+                }
+            }
+        }
+
+        if (alreadyDone != null) {
+            return buildMoveMatched(t0, alreadyDone);
+        }
+        if (waitFuture == null) {
+            JsonObject res = new JsonObject();
+            res.addProperty("ok", true);
+            res.addProperty("matched", true);
+            res.addProperty("event", "move_done");
+            res.addProperty("elapsedMs", System.currentTimeMillis() - t0);
+            res.add("data", getActiveState());
+            return res;
+        }
+
+        long deadline = t0 + Math.max(100, timeoutMs);
+        while (true) {
+            safetyGuard.checkLeaseExpiry();
+            if (killSwitchActive != null && killSwitchActive.getAsBoolean()) {
+                return buildMoveAborted(t0);
+            }
+            long remaining = deadline - System.currentTimeMillis();
+            if (remaining <= 0L) {
+                break;
+            }
+            try {
+                MoveTerminal terminal = waitFuture.get(Math.min(100L, remaining), TimeUnit.MILLISECONDS);
+                return buildMoveMatched(t0, terminal);
+            } catch (TimeoutException ignored) {
+                // keep waiting until deadline or kill switch
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                break;
+            } catch (Exception e) {
+                return JsonUtil.error("wait_for(move_done) failed: " + e.getMessage());
+            }
+        }
+
+        JsonObject res = new JsonObject();
+        res.addProperty("ok", true);
+        res.addProperty("matched", false);
+        res.addProperty("timedOut", true);
+        res.addProperty("event", "move_done");
+        res.addProperty("timeoutMs", timeoutMs);
+        res.addProperty("elapsedMs", System.currentTimeMillis() - t0);
+        res.add("data", getActiveState());
+        return res;
+    }
+
+    private JsonObject buildMoveMatched(long t0, MoveTerminal terminal) {
+        JsonObject res = new JsonObject();
+        res.addProperty("ok", true);
+        res.addProperty("matched", true);
+        res.addProperty("event", "move_done");
+        res.addProperty("elapsedMs", System.currentTimeMillis() - t0);
+        res.addProperty("moveId", terminal.moveId());
+        res.addProperty("moveState", terminal.state());
+        res.addProperty("arrived", terminal.arrived());
+        res.add("data", terminal.toJson());
+        return res;
+    }
+
+    private JsonObject buildMoveAborted(long t0) {
+        JsonObject res = new JsonObject();
+        res.addProperty("ok", false);
+        res.addProperty("matched", false);
+        res.addProperty("aborted", true);
+        res.addProperty("event", "move_done");
+        res.addProperty("elapsedMs", System.currentTimeMillis() - t0);
+        res.addProperty("errorCode", "KILL_SWITCH_ACTIVE");
+        res.addProperty("error", "Aborted: MCP Kill Switch is active.");
         return res;
     }
 

@@ -2,6 +2,7 @@ package dev.mcmcp.debug;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import dev.mcmcp.core.BufferIntegrity;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -57,7 +58,9 @@ public final class LogCaptureAppender extends AbstractAppender {
 
     private final int maxEntries;
     private final Deque<LogEntry> buffer = new ArrayDeque<>();
-    private final AtomicLong nextId = new AtomicLong(1);
+    private long nextId = 1L;
+    private long bufferEpoch = 1L;
+    private long evictedCount = 0L;
     private volatile boolean attached = false;
     private volatile SymbolResolver symbolResolver;
 
@@ -112,8 +115,7 @@ public final class LogCaptureAppender extends AbstractAppender {
             String full = sw.toString();
             throwableStr = full.length() > 4000 ? full.substring(0, 4000) + "\n...[truncated]" : full;
         }
-        LogEntry entry = new LogEntry(
-                nextId.getAndIncrement(),
+        recordEntry(
                 event.getTimeMillis(),
                 event.getLevel() != null ? event.getLevel().name() : "INFO",
                 event.getLoggerName() != null ? event.getLoggerName() : "",
@@ -121,15 +123,39 @@ public final class LogCaptureAppender extends AbstractAppender {
                 msg,
                 throwableStr
         );
+    }
+
+    public LogEntry recordEntry(long timestampMs, String level, String logger, String thread, String message, String throwableStr) {
         synchronized (buffer) {
+            long id = nextId++;
+            LogEntry entry = new LogEntry(
+                    id,
+                    timestampMs,
+                    level != null ? level : "INFO",
+                    logger != null ? logger : "",
+                    thread != null ? thread : "",
+                    message != null ? message : "",
+                    throwableStr
+            );
             while (buffer.size() >= maxEntries) {
                 buffer.removeFirst();
+                evictedCount++;
             }
             buffer.addLast(entry);
+            return entry;
         }
     }
 
+    private BufferIntegrity.BufferSnapshot snapshotLocked() {
+        Long oldest = buffer.isEmpty() ? null : buffer.peekFirst().id();
+        return new BufferIntegrity.BufferSnapshot(Math.max(0L, nextId - 1L), oldest, bufferEpoch, evictedCount, maxEntries, buffer.size());
+    }
+
     public JsonObject query(String minLevel, String loggerFilter, String regexFilter, long sinceId, int limit, boolean includeErrorsOnly) {
+        return query(minLevel, loggerFilter, regexFilter, sinceId, limit, includeErrorsOnly, null);
+    }
+
+    public JsonObject query(String minLevel, String loggerFilter, String regexFilter, long sinceId, int limit, boolean includeErrorsOnly, Long expectedEpoch) {
         int safeLimit = Math.max(1, Math.min(limit <= 0 ? 100 : limit, 500));
         int minRank = levelRank(includeErrorsOnly ? "WARN" : minLevel);
         String loggerLower = (loggerFilter == null || loggerFilter.isBlank()) ? null : loggerFilter.toLowerCase(Locale.ROOT);
@@ -137,14 +163,12 @@ public final class LogCaptureAppender extends AbstractAppender {
 
         JsonArray items = new JsonArray();
         int totalMatched = 0;
-        long latestId = 0;
-        int bufferedCount;
+        BufferIntegrity.BufferSnapshot snap;
+        BufferIntegrity.GapReport gap;
 
         synchronized (buffer) {
-            bufferedCount = buffer.size();
-            if (!buffer.isEmpty()) {
-                latestId = buffer.peekLast().id();
-            }
+            snap = snapshotLocked();
+            gap = BufferIntegrity.evaluateGap(snap, sinceId, expectedEpoch);
             // Iterate newest-last in order, collect matching tail
             Deque<LogEntry> matched = new ArrayDeque<>();
             for (LogEntry e : buffer) {
@@ -177,8 +201,7 @@ public final class LogCaptureAppender extends AbstractAppender {
         res.addProperty("ok", true);
         res.addProperty("source", "live");
         res.addProperty("attached", attached);
-        res.addProperty("buffered", bufferedCount);
-        res.addProperty("latestId", latestId);
+        BufferIntegrity.attachMetadata(res, snap, gap);
         res.addProperty("matched", totalMatched);
         res.addProperty("returned", items.size());
         res.add("entries", items);
@@ -255,6 +278,7 @@ public final class LogCaptureAppender extends AbstractAppender {
     public void clear() {
         synchronized (buffer) {
             buffer.clear();
+            bufferEpoch++;
         }
     }
 

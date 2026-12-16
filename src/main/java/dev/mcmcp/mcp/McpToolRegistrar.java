@@ -69,10 +69,18 @@ public final class McpToolRegistrar {
                         entry("includeInventory", JsonUtil.prop("boolean", "Include non-empty inventory slots (default: false)")),
                         entry("includeRecentErrors", JsonUtil.prop("boolean", "Include up to 5 recent WARN/ERROR logs (default: true)")),
                         entry("includeHud", JsonUtil.prop("boolean", "Include compact scoreboard/bossbar/recent chat summary (default: false)")),
+                        entry("compact", JsonUtil.prop("boolean", "Compact mode: omits nearbyEntities and recentErrors by default to minimize tokens (default: false)")),
+                        entry("sections", JsonUtil.arrayProp("Optional list of top-level sections to keep (e.g. ['world','player','hud','mcp','recentErrors'])", JsonUtil.prop("string", "Section name"))),
                         entry("sinceSeq", JsonUtil.prop("integer", "Optional previous snapshot seq to return compact delta (changed keys only)"))
                 ),
                 args -> {
-                    JsonObject snap = worldScanner.getCompactSnapshot(args);
+                    boolean compact = JsonUtil.getBool(args, "compact", false);
+                    JsonObject scanArgs = args;
+                    if (compact && (args == null || !args.has("maxEntities"))) {
+                        scanArgs = args != null ? args.deepCopy() : new JsonObject();
+                        scanArgs.addProperty("maxEntities", 0);
+                    }
+                    JsonObject snap = worldScanner.getCompactSnapshot(scanArgs);
                     JsonObject mcp = new JsonObject();
                     mcp.addProperty("killSwitch", safetyGuard.isKillSwitchActive());
                     mcp.addProperty("activeScripts", activeScripts.get());
@@ -84,6 +92,7 @@ public final class McpToolRegistrar {
                         JsonObject hud = hudScanner.getHudContext(JsonUtil.schema(Map.of()));
                         JsonObject compactHud = new JsonObject();
                         if (hud.has("latestChatSeq")) compactHud.add("latestChatSeq", hud.get("latestChatSeq"));
+                        if (hud.has("bufferEpoch")) compactHud.add("bufferEpoch", hud.get("bufferEpoch"));
                         if (hud.has("scoreboard") && hud.getAsJsonObject("scoreboard").has("title")) {
                             compactHud.add("scoreboard", hud.get("scoreboard"));
                         }
@@ -96,7 +105,8 @@ public final class McpToolRegistrar {
                         compactHud.add("recentChat", hudScanner.getRecentChat(5, 0L, ""));
                         snap.add("hud", compactHud);
                     }
-                    if (JsonUtil.getBool(args, "includeRecentErrors", true)) {
+                    boolean defaultErrs = !compact;
+                    if (JsonUtil.getBool(args, "includeRecentErrors", defaultErrs)) {
                         JsonObject errLogs = logAppender.query("WARN", "", "", 0L, 5, true);
                         if (errLogs.has("entries")) {
                             JsonArray entries = errLogs.getAsJsonArray("entries");
@@ -116,7 +126,26 @@ public final class McpToolRegistrar {
                         }
                     }
                     long sinceSeq = getLong(args, "sinceSeq", 0L);
-                    return worldScanner.applySnapshotDelta(snap, sinceSeq);
+                    JsonObject out = worldScanner.applySnapshotDelta(snap, sinceSeq);
+                    if (args != null && args.has("sections") && args.get("sections").isJsonArray()) {
+                        JsonArray secArr = args.getAsJsonArray("sections");
+                        if (!secArr.isEmpty()) {
+                            java.util.Set<String> keep = new java.util.HashSet<>(java.util.List.of("ok", "seq", "inWorld", "fps", "delta", "changed", "unchangedKeys"));
+                            for (JsonElement se : secArr) {
+                                if (se != null && se.isJsonPrimitive()) {
+                                    keep.add(se.getAsString());
+                                }
+                            }
+                            JsonObject filtered = new JsonObject();
+                            for (Map.Entry<String, JsonElement> e : out.entrySet()) {
+                                if (keep.contains(e.getKey())) {
+                                    filtered.add(e.getKey(), e.getValue());
+                                }
+                            }
+                            return filtered;
+                        }
+                    }
+                    return out;
                 },
                 Annotations.READ_ONLY
         ));
@@ -193,10 +222,21 @@ public final class McpToolRegistrar {
                                 : new JsonObject();
                         long t0 = System.nanoTime();
                         try {
-                            JsonElement data = target.handler().apply(callArgs);
+                            SafetyGuard.InvocationContext parentCtx = SafetyGuard.getCurrentContext();
+                            SafetyGuard.InvocationContext innerCtx = new SafetyGuard.InvocationContext(
+                                    parentCtx.sessionId(), parentCtx.leaseToken(), true
+                            );
+                            JsonElement data = server.invokeTool(name, callArgs, innerCtx);
                             boolean isErr = McpHttpServer.isToolErrorPayload(data);
+                            boolean fatalLeaseLoss = false;
                             if (isErr && data.isJsonObject()) {
-                                McpHttpServer.attachAutoHint(name, data.getAsJsonObject());
+                                JsonObject errData = data.getAsJsonObject();
+                                McpHttpServer.attachAutoHint(name, errData);
+                                String errCode = JsonUtil.getString(errData, "errorCode", "");
+                                fatalLeaseLoss = JsonUtil.getBool(errData, "fatalLeaseLoss", false)
+                                        || "LEASE_EXPIRED".equals(errCode)
+                                        || "LEASE_REVOKED".equals(errCode)
+                                        || "KILL_SWITCH_ACTIVE".equals(errCode);
                             }
                             itemRes.addProperty("ok", !isErr);
                             itemRes.addProperty("elapsedMs", JsonUtil.round3((System.nanoTime() - t0) / 1_000_000.0));
@@ -204,7 +244,7 @@ public final class McpToolRegistrar {
                             if (isErr) {
                                 failed++;
                                 results.add(itemRes);
-                                if (stopOnError) break;
+                                if (stopOnError || fatalLeaseLoss) break;
                             } else {
                                 succeeded++;
                                 results.add(itemRes);
@@ -229,7 +269,8 @@ public final class McpToolRegistrar {
                     out.add("results", results);
                     return out;
                 },
-                Annotations.SCRIPT_ACTION
+                Annotations.SCRIPT_ACTION,
+                args -> SafetyGuard.AccessLevel.READ_ONLY
         ));
 
         // 1. Status & Control
@@ -260,22 +301,28 @@ public final class McpToolRegistrar {
                     res.add("symbolResolver", symbolResolver.getStats());
 
                     res.add("actionState", actionSimulator.getActiveState());
+                    res.add("lease", safetyGuard.getLeaseStatusJson());
                     return res;
                 }
         ));
 
         server.registerTool(new McpTool(
                 "safety_control",
-                "Control MCP kill switch and safety permissions (actions: status, stop, resume, set_flags).",
+                "Control MCP kill switch, safety permissions, and exclusive test session leases (actions: status, stop, resume, set_flags, acquire_lease, renew_lease, release_lease).",
                 schema(
-                        entry("action", JsonUtil.enumProp("Action to perform", "status", "stop", "resume", "set_flags")),
+                        entry("action", JsonUtil.enumProp("Action to perform", "status", "stop", "resume", "set_flags", "acquire_lease", "renew_lease", "release_lease")),
                         entry("allowInputSimulation", JsonUtil.prop("boolean", "Optional: enable/disable input simulation when action=set_flags")),
                         entry("allowScripts", JsonUtil.prop("boolean", "Optional: enable/disable JS script engine when action=set_flags")),
                         entry("allowReflection", JsonUtil.prop("boolean", "Optional: enable/disable reflection inspector when action=set_flags")),
-                        entry("showHudStatus", JsonUtil.prop("boolean", "Optional: show/hide HUD status badge when action=set_flags"))
+                        entry("showHudStatus", JsonUtil.prop("boolean", "Optional: show/hide HUD status badge when action=set_flags")),
+                        entry("ttlMs", JsonUtil.prop("integer", "Optional lease TTL in ms (3000-30000, default: 15000) for acquire_lease/renew_lease")),
+                        entry("leaseToken", JsonUtil.prop("string", "Lease token for renew_lease/release_lease (or pass X-Mcmcp-Lease-Token header)"))
                 ),
                 args -> {
-                    String action = JsonUtil.getString(args, "action", "status").toLowerCase();
+                    String action = JsonUtil.getString(args, "action", "status").toLowerCase().trim();
+                    SafetyGuard.InvocationContext ctx = SafetyGuard.getCurrentContext();
+                    String token = JsonUtil.getString(args, "leaseToken", "");
+                    if (token.isBlank() && ctx.leaseToken() != null) token = ctx.leaseToken();
                     switch (action) {
                         case "stop", "kill", "emergency_stop" -> {
                             safetyGuard.emergencyStopAll();
@@ -284,6 +331,25 @@ public final class McpToolRegistrar {
                         case "resume", "reset" -> {
                             safetyGuard.resume();
                             return JsonUtil.ok("Kill switch cleared; MCP actions resumed.");
+                        }
+                        case "acquire_lease" -> {
+                            if (!server.hasSession(ctx.sessionId())) {
+                                return JsonUtil.errorWithCode(
+                                        "SESSION_REQUIRED",
+                                        "acquire_lease requires an active initialized Mcp-Session-Id.",
+                                        "Call initialize first and pass the returned Mcp-Session-Id header."
+                                );
+                            }
+                            return safetyGuard.acquireLease(ctx.sessionId(), getLong(args, "ttlMs", SafetyGuard.DEFAULT_LEASE_TTL_MS));
+                        }
+                        case "renew_lease" -> {
+                            Long ttlOverride = args.has("ttlMs") && !args.get("ttlMs").isJsonNull()
+                                    ? getLong(args, "ttlMs", SafetyGuard.DEFAULT_LEASE_TTL_MS)
+                                    : null;
+                            return safetyGuard.renewLease(ctx.sessionId(), token, ttlOverride);
+                        }
+                        case "release_lease" -> {
+                            return safetyGuard.releaseLease(ctx.sessionId(), token);
                         }
                         case "set_flags" -> {
                             if (args.has("allowInputSimulation")) config.allowInputSimulation = JsonUtil.getBool(args, "allowInputSimulation", config.allowInputSimulation);
@@ -298,7 +364,7 @@ public final class McpToolRegistrar {
                             out.addProperty("showHudStatus", config.showHudStatus);
                             return out;
                         }
-                        default -> {
+                        case "status" -> {
                             JsonObject out = new JsonObject();
                             out.addProperty("ok", true);
                             out.addProperty("killSwitch", safetyGuard.isKillSwitchActive());
@@ -306,11 +372,22 @@ public final class McpToolRegistrar {
                             out.addProperty("allowScripts", config.allowScripts);
                             out.addProperty("allowReflection", config.allowReflection);
                             out.addProperty("showHudStatus", config.showHudStatus);
+                            out.add("lease", safetyGuard.getLeaseStatusJson());
                             return out;
+                        }
+                        default -> {
+                            return JsonUtil.errorWithCode("INVALID_ARGUMENT", "Unknown safety_control action: '" + action + "'.");
                         }
                     }
                 },
-                Annotations.LOCAL_STATE
+                Annotations.LOCAL_STATE,
+                args -> switch (JsonUtil.getString(args, "action", "status").toLowerCase().trim()) {
+                    case "status" -> SafetyGuard.AccessLevel.READ_ONLY;
+                    case "stop", "kill", "emergency_stop" -> SafetyGuard.AccessLevel.EMERGENCY_STOP;
+                    case "resume", "reset" -> SafetyGuard.AccessLevel.SAFETY_RESUME;
+                    case "acquire_lease", "renew_lease", "release_lease" -> SafetyGuard.AccessLevel.LEASE_CONTROL;
+                    default -> SafetyGuard.AccessLevel.MUTATING;
+                }
         ));
 
         // 2. World, Entity & GUI Scanning
@@ -424,6 +501,7 @@ public final class McpToolRegistrar {
                         entry("logger", JsonUtil.prop("string", "Substring filter on logger name (Intermediary or Mojang)")),
                         entry("regex", JsonUtil.prop("string", "Regex filter on log message/stacktrace")),
                         entry("sinceId", JsonUtil.prop("integer", "Return only entries with id > sinceId (default: 0)")),
+                        entry("expectedEpoch", JsonUtil.prop("integer", "Optional bufferEpoch from previous watermark to detect explicit buffer clear")),
                         entry("limit", JsonUtil.prop("integer", "Maximum entries/reports returned (default: 100 live, 3 crash_reports)")),
                         entry("maxChars", JsonUtil.prop("integer", "Max chars per crash report (default: 4000, max: 16000)")),
                         entry("errorsOnly", JsonUtil.prop("boolean", "Only return WARN/ERROR/FATAL or entries with throwables (default: false)")),
@@ -444,11 +522,14 @@ public final class McpToolRegistrar {
                             JsonUtil.getString(args, "minLevel", "INFO"),
                             JsonUtil.getString(args, "logger", ""),
                             JsonUtil.getString(args, "regex", ""),
-                            getLong(args, "sinceId", 0L),
+                            getLong(args, "sinceId", -1L),
                             JsonUtil.getInt(args, "limit", 100),
-                            JsonUtil.getBool(args, "errorsOnly", false)
+                            JsonUtil.getBool(args, "errorsOnly", false),
+                            getNullableLong(args, "expectedEpoch")
                     );
-                }
+                },
+                Annotations.READ_ONLY,
+                args -> JsonUtil.getBool(args, "clear", false) ? SafetyGuard.AccessLevel.MUTATING : SafetyGuard.AccessLevel.READ_ONLY
         ));
 
         server.registerTool(new McpTool(
@@ -460,8 +541,10 @@ public final class McpToolRegistrar {
                         entry("name", JsonUtil.prop("string", "Substring filter on packet class/protocol name")),
                         entry("regex", JsonUtil.prop("string", "Regex filter on packet name or serialized fields")),
                         entry("sinceId", JsonUtil.prop("integer", "Return only packets with id > sinceId")),
+                        entry("expectedEpoch", JsonUtil.prop("integer", "Optional bufferEpoch from previous watermark to detect explicit buffer clear")),
                         entry("limit", JsonUtil.prop("integer", "Max packets to return (default: 80, max: 500)")),
                         entry("includeFields", JsonUtil.prop("boolean", "Include reflected packet fields in output (default: true)")),
+                        entry("compact", JsonUtil.prop("boolean", "Compact mode: return only {id, direction, packetId} per packet to save tokens (default: false)")),
                         entry("captureFields", JsonUtil.prop("boolean", "When action=set_fields, enable/disable field reflection during capture")),
                         entry("topN", JsonUtil.prop("integer", "When action=stats, top N packet types to return (default: 25)"))
                 ),
@@ -490,11 +573,18 @@ public final class McpToolRegistrar {
                                 JsonUtil.getString(args, "direction", "ALL"),
                                 JsonUtil.getString(args, "name", ""),
                                 JsonUtil.getString(args, "regex", ""),
-                                getLong(args, "sinceId", 0L),
+                                getLong(args, "sinceId", -1L),
                                 JsonUtil.getInt(args, "limit", 80),
-                                JsonUtil.getBool(args, "includeFields", true)
+                                JsonUtil.getBool(args, "includeFields", true),
+                                getNullableLong(args, "expectedEpoch"),
+                                JsonUtil.getBool(args, "compact", false)
                         );
                     };
+                },
+                Annotations.READ_ONLY,
+                args -> {
+                    String a = JsonUtil.getString(args, "action", "query").toLowerCase().trim();
+                    return ("query".equals(a) || "stats".equals(a)) ? SafetyGuard.AccessLevel.READ_ONLY : SafetyGuard.AccessLevel.MUTATING;
                 }
         ));
 
@@ -505,6 +595,7 @@ public final class McpToolRegistrar {
                         entry("type", JsonUtil.prop("string", "Substring filter on event type (e.g. 'chat', 'screen', 'entity', 'connection')")),
                         entry("regex", JsonUtil.prop("string", "Regex filter on event JSON payload")),
                         entry("sinceId", JsonUtil.prop("integer", "Return only events with id > sinceId")),
+                        entry("expectedEpoch", JsonUtil.prop("integer", "Optional bufferEpoch from previous watermark to detect explicit buffer clear")),
                         entry("limit", JsonUtil.prop("integer", "Maximum events returned (default: 80, max: 500)")),
                         entry("clear", JsonUtil.prop("boolean", "Clear event buffer instead of querying (default: false)"))
                 ),
@@ -516,10 +607,13 @@ public final class McpToolRegistrar {
                     return eventMonitor.query(
                             JsonUtil.getString(args, "type", ""),
                             JsonUtil.getString(args, "regex", ""),
-                            getLong(args, "sinceId", 0L),
-                            JsonUtil.getInt(args, "limit", 80)
+                            getLong(args, "sinceId", -1L),
+                            JsonUtil.getInt(args, "limit", 80),
+                            getNullableLong(args, "expectedEpoch")
                     );
-                }
+                },
+                Annotations.READ_ONLY,
+                args -> JsonUtil.getBool(args, "clear", false) ? SafetyGuard.AccessLevel.MUTATING : SafetyGuard.AccessLevel.READ_ONLY
         ));
 
         server.registerTool(new McpTool(
@@ -625,7 +719,10 @@ public final class McpToolRegistrar {
                     }
                     return overlay.clearOverlay(args);
                 },
-                Annotations.LOCAL_STATE
+                Annotations.LOCAL_STATE,
+                args -> "list".equalsIgnoreCase(JsonUtil.getString(args, "action", "clear").trim())
+                        ? SafetyGuard.AccessLevel.READ_ONLY
+                        : SafetyGuard.AccessLevel.MUTATING
         ));
 
         // 4. Client Action Simulation
@@ -702,6 +799,7 @@ public final class McpToolRegistrar {
                 schema(
                         entry("chatLimit", JsonUtil.prop("integer", "Max recent chat messages to return (0-120, default: 20)")),
                         entry("sinceSeq", JsonUtil.prop("integer", "Only return chat entries with seq > sinceSeq (default: 0)")),
+                        entry("expectedEpoch", JsonUtil.prop("integer", "Optional bufferEpoch from previous watermark to detect explicit chat buffer clear")),
                         entry("chatFilter", JsonUtil.prop("string", "Optional case-insensitive substring filter for chat")),
                         entry("includeScoreboard", JsonUtil.prop("boolean", "Include sidebar scoreboard lines (default: true)")),
                         entry("includeBossbars", JsonUtil.prop("boolean", "Include active bossbars (default: true)")),
@@ -721,7 +819,9 @@ public final class McpToolRegistrar {
                                 entry("regex", JsonUtil.prop("boolean", "Treat filter as regex for chat_match (default: false)")),
                                 entry("direction", JsonUtil.enumProp("Optional packet direction for packet_seen", "S2C", "C2S")),
                                 entry("sinceSeq", JsonUtil.prop("integer", "Race-free cursor for chat_match (pass receipt.chatSeqBefore or latestChatSeq) or packet_seen (packet ID)")),
-                                entry("timeoutMs", JsonUtil.prop("integer", "Timeout in ms (100-15000, default: 5000)"))
+                                entry("expectedEpoch", JsonUtil.prop("integer", "Optional bufferEpoch from watermark to detect explicit buffer clear")),
+                                entry("moveId", JsonUtil.prop("integer", "Optional moveId returned by move_to for race-free move_done waiting")),
+                                entry("timeoutMs", JsonUtil.prop("integer", "Waiter timeout in ms (100-15000, default: 5000). Does not mutate active movement."))
                         ),
                         "event"
                 ),
@@ -822,7 +922,9 @@ public final class McpToolRegistrar {
                 args -> actionSimulator.captureScreenshot(
                         JsonUtil.getBool(args, "includeBase64", false),
                         JsonUtil.getBool(args, "marks", false)
-                )
+                ),
+                Annotations.READ_ONLY,
+                args -> JsonUtil.getBool(args, "marks", false) ? SafetyGuard.AccessLevel.MUTATING : SafetyGuard.AccessLevel.READ_ONLY
         ));
 
         // 4b. Mod GUI Widgets, Tick Block Watcher, Registry Inspector, Session Control & Action Recorder (v1.4)
@@ -837,7 +939,11 @@ public final class McpToolRegistrar {
                         entry("button", JsonUtil.prop("integer", "Mouse button for click_widget (default: 0)"))
                 ),
                 screenUiController::handle,
-                Annotations.WORLD_ACTION
+                Annotations.WORLD_ACTION,
+                args -> {
+                    String a = JsonUtil.getString(args, "action", "inspect").toLowerCase().trim();
+                    return ("inspect".equals(a) || "get_ui".equals(a)) ? SafetyGuard.AccessLevel.READ_ONLY : SafetyGuard.AccessLevel.MUTATING;
+                }
         ));
 
         server.registerTool(new McpTool(
@@ -884,7 +990,11 @@ public final class McpToolRegistrar {
                         entry("worldName", JsonUtil.prop("string", "Singleplayer save folder name for join_world"))
                 ),
                 sessionController::handle,
-                Annotations.WORLD_ACTION
+                Annotations.WORLD_ACTION,
+                args -> {
+                    String a = JsonUtil.getString(args, "action", "status").toLowerCase().trim();
+                    return ("status".equals(a) || "list_worlds".equals(a)) ? SafetyGuard.AccessLevel.READ_ONLY : SafetyGuard.AccessLevel.MUTATING;
+                }
         ));
 
         server.registerTool(new McpTool(
@@ -896,7 +1006,10 @@ public final class McpToolRegistrar {
                         entry("export", JsonUtil.prop("boolean", "Auto-export E2E JSON spec on stop (default: true)"))
                 ),
                 actionRecorder::handle,
-                Annotations.READ_ONLY
+                Annotations.LOCAL_STATE,
+                args -> "status".equalsIgnoreCase(JsonUtil.getString(args, "action", "status").trim())
+                        ? SafetyGuard.AccessLevel.READ_ONLY
+                        : SafetyGuard.AccessLevel.MUTATING
         ));
 
         // 5. Sandboxed Live JS Scripting
@@ -960,7 +1073,11 @@ public final class McpToolRegistrar {
                         );
                     };
                 },
-                Annotations.SCRIPT_ACTION
+                Annotations.SCRIPT_ACTION,
+                args -> {
+                    String a = JsonUtil.getString(args, "action", "list").toLowerCase().trim();
+                    return ("list".equals(a) || "logs".equals(a) || a.isEmpty()) ? SafetyGuard.AccessLevel.READ_ONLY : SafetyGuard.AccessLevel.MUTATING;
+                }
         ));
 
         // 6. MCP Resources, Skill Mapping (2-Tier) & Prompts for Instant Agent Orientation
@@ -1083,6 +1200,15 @@ public final class McpToolRegistrar {
 
     private static Map.Entry<String, JsonObject> entry(String k, JsonObject v) {
         return Map.entry(k, v);
+    }
+
+    private static Long getNullableLong(JsonObject obj, String key) {
+        if (obj == null || !obj.has(key) || obj.get(key).isJsonNull()) return null;
+        try {
+            return obj.get(key).getAsLong();
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static long getLong(JsonObject obj, String key, long def) {

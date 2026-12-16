@@ -89,7 +89,7 @@ public final class MinecraftMcpMod implements ClientModInitializer {
 
         this.worldScanner = new WorldScanner(dispatcher);
         this.guiInspector = new GuiInspector(dispatcher);
-        this.hudScanner = new HudContextScanner(dispatcher);
+        this.hudScanner = new HudContextScanner(dispatcher, config.chatBufferSize);
         this.profiler = new MetricsProfiler(dispatcher);
         this.packetInspector = new PacketInspector(config.packetBufferSize, config.capturePacketFieldsByDefault);
         activePacketInspector = this.packetInspector;

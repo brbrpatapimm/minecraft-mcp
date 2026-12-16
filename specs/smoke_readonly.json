@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 2,
+  "name": "smoke_readonly_multiplayer_safe",
+  "description": "Multiplayer-safe live smoke test verifying lease, preflight, read-only macros, watermarks, local overlay auto-cleanup, and error handling without sending any gameplay packets.",
+  "tags": ["smoke", "readonly", "multiplayer-safe"],
+  "screenshotOnFailure": false,
+  "preflight": {
+    "enabled": true,
+    "checkKillSwitch": true,
+    "requireInWorld": true,
+    "requireInputSimulation": true,
+    "requireNoPersistentScripts": true
+  },
+  "cleanupPolicy": {
+    "releaseOwnedKeys": true,
+    "cancelOwnedMoves": true,
+    "closeMutatedGui": true,
+    "clearOwnedOverlays": true,
+    "stopOwnedScripts": true
+  },
+  "steps": [
+    {
+      "id": "verify_status_and_active_lease",
+      "tool": "get_status",
+      "expect": [
+        {"path": "ok", "op": "eq", "value": true},
+        {"path": "toolCount", "op": "gte", "value": 39},
+        {"path": "killSwitch", "op": "eq", "value": false},
+        {"path": "lease.active", "op": "eq", "value": true}
+      ]
+    },
+    {
+      "id": "capture_player_state",
+      "tool": "get_player_state",
+      "saveAs": "player",
+      "expect": [
+        {"path": "ok", "op": "eq", "value": true},
+        {"path": "health", "op": "gt", "value": 0},
+        {"path": "blockPos.y", "op": "gte", "value": -64}
+      ]
+    },
+    {
+      "id": "assert_metrics_healthy",
+      "assertMetrics": {
+        "minFps": 1,
+        "maxP95FrameMs": 250.0
+      }
+    },
+    {
+      "id": "assert_no_fatal_logs",
+      "assertLog": {
+        "minLevel": "FATAL",
+        "negative": true
+      }
+    },
+    {
+      "id": "assert_packet_buffer_readable",
+      "assertPacket": {
+        "minCount": 0
+      }
+    },
+    {
+      "id": "assert_chat_negative_with_cursor",
+      "assertChat": {
+        "contains": "__MCMCP_SMOKE_IMPOSSIBLE_TOKEN_8472__",
+        "timeoutMs": 250,
+        "negative": true
+      }
+    },
+    {
+      "id": "assert_snapshot_world_present",
+      "assertSnapshot": {
+        "subset": {"inWorld": true},
+        "allowlist": ["inWorld", "world"]
+      }
+    },
+    {
+      "id": "create_local_overlay_for_auto_cleanup",
+      "tool": "set_overlay",
+      "arguments": {
+        "id": "mcmcp_smoke_readonly_ov",
+        "text": "MCP Readonly Smoke"
+      },
+      "expect": [
+        {"path": "ok", "op": "eq", "value": true}
+      ]
+    },
+    {
+      "id": "verify_expected_tool_error_layer",
+      "tool": "safety_control",
+      "arguments": {"action": "invalid_action_smoke_probe"},
+      "expectError": {
+        "layer": "mcp_tool",
+        "messageContains": "Unknown"
+      }
+    }
+  ]
+}

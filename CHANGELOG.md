@@ -2,6 +2,15 @@
 
 All notable changes to **Minecraft Universal MCP (Fabric 1.21.11)** are documented in this file.
 
+## [1.5.0] - 2026-12-16
+
+### Architecture Hardening (Phase 1), Universal E2E Testing Engine (Phase 2) & Efficiency Upgrades
+- **Centralized Mutation Gate & Exclusive TTL Test Leases (`SafetyGuard` + `McpHttpServer`)**: Added `acquire_lease`, `renew_lease`, `release_lease`, `X-Mcmcp-Lease-Token` enforcement (`CLIENT_BUSY_TEST_LEASE`), `SESSION_REQUIRED` guard, and automatic lease-expiry cleanup hooks.
+- **Ring Buffer Integrity (`BufferIntegrity`)**: Added monotonic `bufferEpoch`, `oldestId`/`latestId`, `evictedCount`, and explicit `bufferGap`/`gapReason` (`ring_overflow`, `explicit_clear`) across `PacketInspector`, `EventMonitor`, `LogCaptureAppender`, and `HudContextScanner`.
+- **Deterministic Movement & Navigation (`ActionSimulator` + `LocalPathfinder`)**: Added monotonic `moveId` propagation, rolling-horizon A* segment replanning beyond 32 blocks, fail-fast `GOAL_BLOCKED` pre-check on loaded chunks, and 40-tick stuck watchdog (`moveState="stuck"`).
+- **Token-Efficient Diagnostics (`get_snapshot` + `query_packets`)**: Added `compact=true` and `sections=[...]` projection on `get_snapshot` (plus `hud.bufferEpoch`), and `compact=true` mode on `query_packets`.
+- **Phase 2 Universal E2E Runner & Pytest Bridge (`scripts/mcp_*.py`, `specs/`)**: Added canonical v2 compiler, generic predicate operators & subset epsilon matching, multi-buffer watermark auto-injection, buffer-gap truth table, 4-layer `expectError`, preflight `SKIP`/`BLOCKED`, ownership-scoped cleanup (moves, keys, GUI, overlays, persistent scripts), single-`batch_call` auto failure-triage bundle, local PID lock, `--repeat` latency stats, native `pytest --junitxml` bridge, Java-to-Python contract tests (`scripts/test_mcp_contracts.py`), and preset specs (`specs/smoke_readonly.json`, `specs/smoke_singleplayer.json`).
+
 ## [1.4.0] - 2026-12-15
 
 ### Full Mod UI Control, Session Orchestration, Tick Block Watcher, Registries & E2E Runner

@@ -2,6 +2,7 @@ package dev.mcmcp.scan;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import dev.mcmcp.core.BufferIntegrity;
 import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.MainThreadDispatcher;
 import dev.mcmcp.mixin.BossHealthOverlayAccessor;
@@ -54,10 +55,14 @@ public final class HudContextScanner {
         }
     }
 
+    public record ChatScanResult(ChatEntry matched, BufferIntegrity.BufferSnapshot snapshot, BufferIntegrity.GapReport gap) {}
+
     private final MainThreadDispatcher dispatcher;
     private final int chatCapacity;
     private final Deque<ChatEntry> chatBuffer = new ArrayDeque<>();
-    private final AtomicLong chatSeq = new AtomicLong(0);
+    private long nextChatSeq = 1L;
+    private long bufferEpoch = 1L;
+    private long evictedCount = 0L;
     private final List<Consumer<ChatEntry>> chatListeners = new CopyOnWriteArrayList<>();
 
     private volatile String lastOverlayText = "";
@@ -95,15 +100,16 @@ public final class HudContextScanner {
     public void recordChat(String type, String rawText) {
         String clean = sanitizeText(rawText);
         if (clean.isEmpty()) return;
-        ChatEntry entry = new ChatEntry(
-                chatSeq.incrementAndGet(),
-                System.currentTimeMillis(),
-                type == null ? "chat" : type,
-                JsonUtil.truncate(clean, 320)
-        );
+        long now = System.currentTimeMillis();
+        String safeType = type == null ? "chat" : type;
+        String truncated = JsonUtil.truncate(clean, 320);
+        ChatEntry entry;
         synchronized (chatBuffer) {
+            long seq = nextChatSeq++;
+            entry = new ChatEntry(seq, now, safeType, truncated);
             while (chatBuffer.size() >= chatCapacity) {
                 chatBuffer.removeFirst();
+                evictedCount++;
             }
             chatBuffer.addLast(entry);
         }
@@ -112,6 +118,13 @@ public final class HudContextScanner {
                 listener.accept(entry);
             } catch (Throwable ignored) {
             }
+        }
+    }
+
+    public void clearChat() {
+        synchronized (chatBuffer) {
+            chatBuffer.clear();
+            bufferEpoch++;
         }
     }
 
@@ -124,7 +137,39 @@ public final class HudContextScanner {
     }
 
     public long getLatestChatSeq() {
-        return chatSeq.get();
+        synchronized (chatBuffer) { return Math.max(0L, nextChatSeq - 1L); }
+    }
+
+    public BufferIntegrity.BufferSnapshot getBufferSnapshot() {
+        synchronized (chatBuffer) { return snapshotLocked(); }
+    }
+
+    private BufferIntegrity.BufferSnapshot snapshotLocked() {
+        Long oldest = chatBuffer.isEmpty() ? null : chatBuffer.peekFirst().seq();
+        return new BufferIntegrity.BufferSnapshot(Math.max(0L, nextChatSeq - 1L), oldest, bufferEpoch, evictedCount, chatCapacity, chatBuffer.size());
+    }
+
+    public ChatScanResult scanFirstChatSince(long sinceSeq, Long expectedEpoch, String filter, boolean useRegex) {
+        String cleanFilter = filter == null ? "" : filter.trim();
+        Pattern pat = (useRegex && !cleanFilter.isEmpty()) ? Pattern.compile(cleanFilter, Pattern.CASE_INSENSITIVE) : null;
+        String filterLower = cleanFilter.toLowerCase(Locale.ROOT);
+        synchronized (chatBuffer) {
+            BufferIntegrity.BufferSnapshot snap = snapshotLocked();
+            BufferIntegrity.GapReport gap = BufferIntegrity.evaluateGap(snap, sinceSeq, expectedEpoch);
+            ChatEntry found = null;
+            if (sinceSeq >= 0) {
+                for (ChatEntry e : chatBuffer) {
+                    if (e.seq() <= sinceSeq) continue;
+                    boolean matches = cleanFilter.isEmpty()
+                            || (pat != null ? pat.matcher(e.text()).find() : e.text().toLowerCase(Locale.ROOT).contains(filterLower));
+                    if (matches) {
+                        found = e;
+                        break;
+                    }
+                }
+            }
+            return new ChatScanResult(found, snap, gap);
+        }
     }
 
     /**
@@ -132,21 +177,7 @@ public final class HudContextScanner {
      * Eliminates race conditions between send_chat and wait_for(chat_match).
      */
     public ChatEntry findFirstChatSince(long sinceSeq, String filter, boolean useRegex) {
-        if (sinceSeq < 0) return null;
-        String cleanFilter = filter == null ? "" : filter.trim();
-        Pattern pat = (useRegex && !cleanFilter.isEmpty()) ? Pattern.compile(cleanFilter, Pattern.CASE_INSENSITIVE) : null;
-        String filterLower = cleanFilter.toLowerCase(Locale.ROOT);
-        synchronized (chatBuffer) {
-            for (ChatEntry e : chatBuffer) {
-                if (e.seq() <= sinceSeq) continue;
-                boolean matches = cleanFilter.isEmpty()
-                        || (pat != null ? pat.matcher(e.text()).find() : e.text().toLowerCase(Locale.ROOT).contains(filterLower));
-                if (matches) {
-                    return e;
-                }
-            }
-        }
-        return null;
+        return scanFirstChatSince(sinceSeq, null, filter, useRegex).matched();
     }
 
     public JsonArray getRecentChat(int limit, long sinceSeq, String containsFilter) {
@@ -172,17 +203,22 @@ public final class HudContextScanner {
         int chatLimit = Math.max(0, Math.min(JsonUtil.getInt(args, "chatLimit", 20), chatCapacity));
         long sinceSeq = args != null && args.has("sinceSeq") && !args.get("sinceSeq").isJsonNull()
                 ? args.get("sinceSeq").getAsLong()
-                : 0L;
+                : -1L;
         String chatFilter = JsonUtil.getString(args, "chatFilter", "");
         boolean includeScoreboard = JsonUtil.getBool(args, "includeScoreboard", true);
         boolean includeBossbars = JsonUtil.getBool(args, "includeBossbars", true);
         boolean includeTitles = JsonUtil.getBool(args, "includeTitles", true);
 
+        Long expectedEpoch = (args != null && args.has("expectedEpoch") && !args.get("expectedEpoch").isJsonNull())
+                ? JsonUtil.getLong(args, "expectedEpoch", 0L)
+                : null;
         return dispatcher.call(() -> {
             Minecraft mc = Minecraft.getInstance();
             JsonObject res = new JsonObject();
             res.addProperty("ok", true);
-            res.addProperty("latestChatSeq", chatSeq.get());
+            BufferIntegrity.BufferSnapshot snap = getBufferSnapshot();
+            BufferIntegrity.GapReport gap = BufferIntegrity.evaluateGap(snap, sinceSeq, expectedEpoch);
+            BufferIntegrity.attachChatMetadata(res, snap, gap);
 
             if (chatLimit > 0) {
                 res.add("chat", getRecentChat(chatLimit, sinceSeq, chatFilter));
@@ -209,7 +245,9 @@ public final class HudContextScanner {
      */
     public JsonObject buildCompactHudSummaryOnClientThread(Minecraft mc, int maxChatLines) {
         JsonObject hud = new JsonObject();
-        hud.addProperty("latestChatSeq", chatSeq.get());
+        BufferIntegrity.BufferSnapshot chatSnap = getBufferSnapshot();
+        hud.addProperty("latestChatSeq", chatSnap.latestId());
+        hud.addProperty("chatBufferEpoch", chatSnap.bufferEpoch());
         if (mc.level != null) {
             JsonObject sb = readScoreboardSidebar(mc.level.getScoreboard());
             if (sb.has("title")) {
