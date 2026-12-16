@@ -9,7 +9,10 @@ import dev.mcmcp.config.McpConfig;
 import dev.mcmcp.core.EventWaiter;
 import dev.mcmcp.core.MainThreadDispatcher;
 import dev.mcmcp.core.SafetyGuard;
+import dev.mcmcp.debug.CrashAnalyzer;
+import dev.mcmcp.debug.ErrorFingerprinter;
 import dev.mcmcp.debug.EventMonitor;
+import dev.mcmcp.debug.FreezeWatchdog;
 import dev.mcmcp.debug.LogCaptureAppender;
 import dev.mcmcp.debug.MetricsProfiler;
 import dev.mcmcp.debug.PacketInspector;
@@ -65,6 +68,9 @@ public final class MinecraftMcpMod implements ClientModInitializer {
     private LogCaptureAppender logAppender;
     private SymbolResolver symbolResolver;
     private ReflectionInspector reflection;
+    private CrashAnalyzer crashAnalyzer;
+    private ErrorFingerprinter errorFingerprinter;
+    private FreezeWatchdog freezeWatchdog;
     private VisualOverlayRenderer overlay;
     private ActionSimulator actionSimulator;
     private ScreenUiController screenUiController;
@@ -99,6 +105,33 @@ public final class MinecraftMcpMod implements ClientModInitializer {
         this.symbolResolver = new SymbolResolver();
         this.logAppender.setSymbolResolver(symbolResolver);
         this.reflection = new ReflectionInspector(config, dispatcher, symbolResolver);
+        this.crashAnalyzer = new CrashAnalyzer(symbolResolver, reflection);
+        this.errorFingerprinter = new ErrorFingerprinter(256);
+        this.errorFingerprinter.setSymbolResolver(symbolResolver);
+        this.errorFingerprinter.setCrashAnalyzer(crashAnalyzer);
+        this.errorFingerprinter.setContextProvider(() -> {
+            com.google.gson.JsonObject ctx = new com.google.gson.JsonObject();
+            if (eventMonitor != null) {
+                if (eventMonitor.getLastScreenClass() != null) {
+                    ctx.addProperty("screen", eventMonitor.getLastScreenClass());
+                }
+                if (eventMonitor.getLastScreenTitle() != null) {
+                    ctx.addProperty("screenTitle", eventMonitor.getLastScreenTitle());
+                }
+                ctx.add("recentEvents", eventMonitor.getRecentCompact(5));
+            }
+            if (packetInspector != null) {
+                ctx.add("recentPackets", packetInspector.getRecentCompact(5));
+            }
+            return ctx;
+        });
+        this.logAppender.setErrorFingerprinter(errorFingerprinter);
+        this.freezeWatchdog = new FreezeWatchdog(symbolResolver, crashAnalyzer, config.freezeWatchdogThresholdMs);
+        this.freezeWatchdog.setOnFreezeDetected(incident -> {
+            if (eventMonitor != null) {
+                eventMonitor.emit("client_freeze_detected", incident);
+            }
+        });
         this.overlay = new VisualOverlayRenderer(config, safetyGuard, () -> activeScripts.get() + (scriptEngine != null ? scriptEngine.getPersistentScriptCount() : 0));
         this.actionSimulator = new ActionSimulator(config, dispatcher, safetyGuard);
         this.actionSimulator.setHudScanner(hudScanner);
@@ -149,6 +182,10 @@ public final class MinecraftMcpMod implements ClientModInitializer {
 
         ClientTickEvents.END_CLIENT_TICK.register(this::onClientTick);
 
+        if (config.freezeWatchdogEnabled) {
+            freezeWatchdog.start();
+        }
+
         // Register /mcmcp client commands
         registerCommands();
 
@@ -160,6 +197,10 @@ public final class MinecraftMcpMod implements ClientModInitializer {
     }
 
     private void onClientTick(Minecraft mc) {
+        if (freezeWatchdog != null) {
+            String screenName = (mc != null && mc.screen != null) ? mc.screen.getClass().getName() : null;
+            freezeWatchdog.heartbeat(screenName);
+        }
         if (killSwitchKey != null) {
             while (killSwitchKey.consumeClick()) {
                 if (safetyGuard.isKillSwitchActive()) {
@@ -194,6 +235,9 @@ public final class MinecraftMcpMod implements ClientModInitializer {
                 logAppender,
                 symbolResolver,
                 reflection,
+                crashAnalyzer,
+                errorFingerprinter,
+                freezeWatchdog,
                 overlay,
                 actionSimulator,
                 screenUiController,
@@ -333,6 +377,8 @@ public final class MinecraftMcpMod implements ClientModInitializer {
         dst.logBufferSize = src.logBufferSize;
         dst.packetBufferSize = src.packetBufferSize;
         dst.eventBufferSize = src.eventBufferSize;
+        dst.freezeWatchdogEnabled = src.freezeWatchdogEnabled;
+        dst.freezeWatchdogThresholdMs = src.freezeWatchdogThresholdMs;
     }
 
     private static void sendClientToast(Minecraft mc, Component message) {
@@ -349,6 +395,9 @@ public final class MinecraftMcpMod implements ClientModInitializer {
         }
         if (mcpServer != null) {
             mcpServer.stop();
+        }
+        if (freezeWatchdog != null) {
+            freezeWatchdog.stop();
         }
         if (logAppender != null) {
             logAppender.detach();

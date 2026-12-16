@@ -389,6 +389,41 @@ def make_live_java_contract_handler(
                 "wasRecording": True,
             }
 
+        if tool == "query_error_groups":
+            return {
+                "ok": True,
+                "totalGroups": 1,
+                "totalOccurrences": 3,
+                "matched": 1,
+                "returned": 1,
+                "groups": [
+                    {
+                        "fingerprint": "a1b2c3d4e5f6",
+                        "level": "ERROR",
+                        "count": 3,
+                        "logger": "net.minecraft.class_757",
+                        "readableLogger": "net.minecraft.client.renderer.GameRenderer",
+                        "exceptionClass": "java.lang.NullPointerException",
+                        "category": "MIXIN_CONFLICT_OR_INJECTION",
+                        "suspectedMods": ["examplemod"],
+                        "sampleMessage": "Render mixin hook threw NPE",
+                    }
+                ],
+            }
+
+        if tool == "diagnose_crash":
+            return {
+                "ok": True,
+                "found": True,
+                "sourceType": "live_errors",
+                "category": "MIXIN_CONFLICT_OR_INJECTION",
+                "rootCauseClass": "java.lang.NullPointerException",
+                "rootCauseMessage": "Cannot invoke method on null",
+                "suspectedMods": [{"modId": "examplemod", "score": 95, "confidence": "high"}],
+                "summary": "[MIXIN_CONFLICT_OR_INJECTION] java.lang.NullPointerException | top suspect: examplemod",
+                "recommendations": ["Inspect target class mixins with inspect_mixins"],
+            }
+
         if tool == "capture_screenshot":
             return {"ok": True, "path": "screenshots/contract_fail.png"}
 
@@ -480,6 +515,10 @@ class TestJavaPythonContracts(unittest.TestCase):
             self.assertEqual(ev.get("world", {}).get("singleplayer"), False)
             self.assertEqual(ev.get("player", {}).get("name"), "Legendaryyyyyyy")
             self.assertEqual(ev.get("fps"), 60)
+            self.assertTrue(ev.get("errorGroups"))
+            self.assertEqual(ev.get("errorGroups")[0].get("fingerprint"), "a1b2c3d4e5f6")
+            self.assertEqual(ev.get("crashDiagnosis", {}).get("category"), "MIXIN_CONFLICT_OR_INJECTION")
+            self.assertEqual(ev.get("crashDiagnosis", {}).get("suspectedMods")[0].get("modId"), "examplemod")
 
             # Confirm triage evidence used a single batch_call (not 5 separate HTTP tool calls)
             batch_calls = [c for c in srv.recorded_calls if c["tool"] == "batch_call"]

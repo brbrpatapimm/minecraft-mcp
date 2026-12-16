@@ -12,7 +12,10 @@ import dev.mcmcp.config.McpConfig;
 import dev.mcmcp.core.EventWaiter;
 import dev.mcmcp.core.JsonUtil;
 import dev.mcmcp.core.SafetyGuard;
+import dev.mcmcp.debug.CrashAnalyzer;
+import dev.mcmcp.debug.ErrorFingerprinter;
 import dev.mcmcp.debug.EventMonitor;
+import dev.mcmcp.debug.FreezeWatchdog;
 import dev.mcmcp.debug.LogCaptureAppender;
 import dev.mcmcp.debug.MetricsProfiler;
 import dev.mcmcp.debug.PacketInspector;
@@ -49,6 +52,9 @@ public final class McpToolRegistrar {
             LogCaptureAppender logAppender,
             SymbolResolver symbolResolver,
             ReflectionInspector reflection,
+            CrashAnalyzer crashAnalyzer,
+            ErrorFingerprinter errorFingerprinter,
+            FreezeWatchdog freezeWatchdog,
             VisualOverlayRenderer overlay,
             ActionSimulator actionSimulator,
             ScreenUiController screenUiController,
@@ -530,6 +536,144 @@ public final class McpToolRegistrar {
                 },
                 Annotations.READ_ONLY,
                 args -> JsonUtil.getBool(args, "clear", false) ? SafetyGuard.AccessLevel.MUTATING : SafetyGuard.AccessLevel.READ_ONLY
+        ));
+
+        server.registerTool(new McpTool(
+                "diagnose_crash",
+                "Intelligent Crash & Bug Diagnosis: parses crash reports, live log exceptions, fingerprinted error groups, or raw stacktraces; deobfuscates Intermediary frames, detects Mixin blame/conflicts, ranks suspected mods, classifies root cause, and attaches recent freeze incidents.",
+                schema(
+                        entry("source", JsonUtil.enumProp("Diagnosis target (default: auto = latest live exception if present, else newest crash report)", "auto", "crash_report", "live_errors", "stacktrace")),
+                        entry("fileName", JsonUtil.prop("string", "Optional crash report filename or substring when source='crash_report'")),
+                        entry("fingerprint", JsonUtil.prop("string", "Optional error group fingerprint from query_error_groups to diagnose deeply")),
+                        entry("stacktrace", JsonUtil.prop("string", "Raw stacktrace or crash text to analyze when source='stacktrace'")),
+                        entry("inspectAppliedMixins", JsonUtil.prop("boolean", "Cross-check live applied mixins on top Minecraft stack classes (default: true)")),
+                        entry("includeRawExcerpt", JsonUtil.prop("boolean", "Include truncated raw crash report excerpt (default: false)")),
+                        entry("includeRecentFreezes", JsonUtil.prop("boolean", "Attach recent FreezeWatchdog incidents if any (default: true)"))
+                ),
+                args -> {
+                    String source = JsonUtil.getString(args, "source", "auto").toLowerCase();
+                    String fileName = JsonUtil.getString(args, "fileName", "");
+                    String fingerprint = JsonUtil.getString(args, "fingerprint", "");
+                    String rawStack = JsonUtil.getString(args, "stacktrace", "");
+                    boolean inspectMixins = JsonUtil.getBool(args, "inspectAppliedMixins", true);
+                    boolean includeRaw = JsonUtil.getBool(args, "includeRawExcerpt", false);
+                    boolean includeFreezes = JsonUtil.getBool(args, "includeRecentFreezes", true);
+
+                    JsonObject result;
+                    if (!fingerprint.isBlank() && errorFingerprinter != null) {
+                        JsonObject grp = errorFingerprinter.getGroupByFingerprint(fingerprint);
+                        if (grp == null) {
+                            return JsonUtil.error("Error group fingerprint not found: " + fingerprint);
+                        }
+                        String sampleThrow = JsonUtil.getString(grp, "sampleThrowable", "");
+                        String sampleMsg = JsonUtil.getString(grp, "sampleMessage", "");
+                        result = crashAnalyzer.analyzeStacktrace(!sampleThrow.isBlank() ? sampleThrow : sampleMsg, sampleMsg, inspectMixins);
+                        result.addProperty("sourceType", "error_group");
+                        result.addProperty("fingerprint", fingerprint);
+                        result.add("errorGroup", grp);
+                    } else if ("stacktrace".equals(source) || (!rawStack.isBlank() && "auto".equals(source))) {
+                        if (rawStack.isBlank()) {
+                            return JsonUtil.error("Parameter 'stacktrace' is required when source='stacktrace'.");
+                        }
+                        result = crashAnalyzer.analyzeStacktrace(rawStack, null, inspectMixins);
+                    } else if ("crash_report".equals(source)) {
+                        result = crashAnalyzer.analyzeLatestCrashReport(null, fileName, includeRaw, inspectMixins);
+                    } else if ("live_errors".equals(source)) {
+                        result = diagnoseLiveErrors(logAppender, crashAnalyzer, inspectMixins);
+                    } else {
+                        JsonObject live = diagnoseLiveErrors(logAppender, crashAnalyzer, inspectMixins);
+                        if (live.has("found") && live.get("found").getAsBoolean()) {
+                            result = live;
+                        } else {
+                            JsonObject cr = crashAnalyzer.analyzeLatestCrashReport(null, fileName, includeRaw, inspectMixins);
+                            if (cr.has("found") && cr.get("found").getAsBoolean()) {
+                                result = cr;
+                            } else {
+                                result = live;
+                                result.addProperty("crashReportsChecked", true);
+                            }
+                        }
+                    }
+
+                    if (includeFreezes && freezeWatchdog != null) {
+                        JsonArray freezes = freezeWatchdog.getRecentFreezes(3);
+                        if (!freezes.isEmpty()) {
+                            result.add("recentFreezes", freezes);
+                        }
+                        result.add("freezeWatchdog", freezeWatchdog.getStatus());
+                    }
+                    return result;
+                },
+                Annotations.READ_ONLY,
+                args -> SafetyGuard.AccessLevel.READ_ONLY
+        ));
+
+        server.registerTool(new McpTool(
+                "query_error_groups",
+                "Query deduplicated WARN/ERROR/FATAL error fingerprints captured from live logs, with occurrence counts, suspected mods, failure category, and correlated pre-error events/packets/screen context.",
+                schema(
+                        entry("minLevel", JsonUtil.enumProp("Minimum severity level (default: WARN)", "WARN", "ERROR", "FATAL")),
+                        entry("minCount", JsonUtil.prop("integer", "Minimum occurrences required to include group (default: 1)")),
+                        entry("search", JsonUtil.prop("string", "Optional substring filter across fingerprint, logger, exception, message, or suspected mod")),
+                        entry("sortBy", JsonUtil.enumProp("Sort order (default: lastSeen)", "lastSeen", "count")),
+                        entry("limit", JsonUtil.prop("integer", "Maximum error groups to return (1-100, default: 25)")),
+                        entry("includeContext", JsonUtil.prop("boolean", "Include correlated pre-error events/packets/screen snapshot (default: true)")),
+                        entry("includeThrowable", JsonUtil.prop("boolean", "Include sample stacktrace text per group (default: false)")),
+                        entry("fingerprint", JsonUtil.prop("string", "Fetch a single error group in full detail (including stacktrace & context)")),
+                        entry("clear", JsonUtil.prop("boolean", "Clear all accumulated error groups (default: false)"))
+                ),
+                args -> {
+                    if (JsonUtil.getBool(args, "clear", false)) {
+                        errorFingerprinter.clear();
+                        return JsonUtil.ok("Error fingerprint groups cleared.");
+                    }
+                    String fp = JsonUtil.getString(args, "fingerprint", "");
+                    if (!fp.isBlank()) {
+                        JsonObject grp = errorFingerprinter.getGroupByFingerprint(fp);
+                        if (grp == null) {
+                            return JsonUtil.error("Error group fingerprint not found: " + fp);
+                        }
+                        JsonObject res = new JsonObject();
+                        res.addProperty("ok", true);
+                        res.add("group", grp);
+                        return res;
+                    }
+                    return errorFingerprinter.query(
+                            JsonUtil.getString(args, "minLevel", "WARN"),
+                            JsonUtil.getInt(args, "minCount", 1),
+                            JsonUtil.getString(args, "search", ""),
+                            JsonUtil.getString(args, "sortBy", "lastSeen"),
+                            JsonUtil.getInt(args, "limit", 25),
+                            JsonUtil.getBool(args, "includeContext", true),
+                            JsonUtil.getBool(args, "includeThrowable", false)
+                    );
+                },
+                Annotations.READ_ONLY,
+                args -> JsonUtil.getBool(args, "clear", false) ? SafetyGuard.AccessLevel.MUTATING : SafetyGuard.AccessLevel.READ_ONLY
+        ));
+
+        server.registerTool(new McpTool(
+                "capture_thread_dump",
+                "Capture a live deobfuscated JVM thread dump with deadlock detection, lock owners, render-thread mod attribution, and automatic FreezeWatchdog hang history. Safe to call even when the Render thread is frozen.",
+                schema(
+                        entry("includeAllThreads", JsonUtil.prop("boolean", "Include all JVM threads up to 80 (default: false = Render + deadlocked + Minecraft/Netty/Worker threads)")),
+                        entry("includeDaemon", JsonUtil.prop("boolean", "Include additional non-core threads when includeAllThreads=false (default: false)")),
+                        entry("maxFrames", JsonUtil.prop("integer", "Max stack frames per thread (5-120, default: 25)")),
+                        entry("clearHistory", JsonUtil.prop("boolean", "Clear recorded FreezeWatchdog hang incidents instead of dumping (default: false)"))
+                ),
+                args -> {
+                    if (JsonUtil.getBool(args, "clearHistory", false)) {
+                        freezeWatchdog.clearHistory();
+                        return JsonUtil.ok("FreezeWatchdog history cleared.");
+                    }
+                    return freezeWatchdog.captureThreadDump(
+                            JsonUtil.getBool(args, "includeAllThreads", false),
+                            JsonUtil.getBool(args, "includeDaemon", false),
+                            JsonUtil.getInt(args, "maxFrames", 25)
+                    );
+                },
+                Annotations.READ_ONLY,
+                args -> JsonUtil.getBool(args, "clearHistory", false) ? SafetyGuard.AccessLevel.MUTATING : SafetyGuard.AccessLevel.READ_ONLY
         ));
 
         server.registerTool(new McpTool(
@@ -1101,16 +1245,27 @@ public final class McpToolRegistrar {
                 "Agent Quickstart Guide",
                 "Concise workflow cheat sheet: fast-start tools, batching, reflection aliases, JS globals, and safety rules.",
                 "text/markdown",
-                () -> "# Minecraft Universal MCP v1.3.1 — Agent Quickstart\n\n" +
+                () -> "# Minecraft Universal MCP v1.6.0 — Agent Quickstart\n\n" +
                         "1. **Start with `get_snapshot`**: 1 call gives world, player, crosshair, open GUI, nearby entities, HUD summary, and recent errors. Pass `sinceSeq` on subsequent calls for token-saving delta diffs.\n" +
                         "2. **Batch with `batch_call`**: Combine up to 15 read/debug/action calls in 1 round-trip.\n" +
                         "3. **Zero-Polling Multiplayer Flow**: Call `get_hud_context` for chat/scoreboard/bossbars/titles, read `receipt.chatSeqBefore` on `send_chat`/`interact_gui`, and pass it as `sinceSeq` to `wait_for` (`chat_match`, `gui_open`, `packet_seen`, `move_done`, `world_change`).\n" +
                         "4. **Spatial & 8-Dir A***: Call `local_map` for a compact 2D ASCII walkability grid and `move_to(pathfind=true)` for fence/hazard-aware 8-direction A* navigation.\n" +
                         "5. **Reflection & Full Symbolizer**: `inspect_class` & `inspect_mixins` accept short aliases (`Minecraft`, `Gui`, `LevelRenderer`, etc.) and resolve Intermediary classes/fields/methods automatically when `config/mcmcp_mappings.tiny.gz` is present.\n" +
                         "6. **2-Tier Skill Mapping**: Read `minecraft://skills` or `minecraft://skills/<name>` on-demand for task playbooks.\n" +
-                        "7. **Safety**: `readOnlyHint: true` tools never mutate game state. Press `F9` or call `safety_control(action='stop')` for emergency halt.\n"
+                        "7. **Intelligent Crash & Bug Diagnosis**: Call `diagnose_crash` (auto/crash_report/live_errors/stacktrace), `query_error_groups` (deduplicated exceptions + pre-error events/packets), and `capture_thread_dump` (deadlocks + FreezeWatchdog hang dumps).\n" +
+                        "8. **Safety**: `readOnlyHint: true` tools never mutate game state. Press `F9` or call `safety_control(action='stop')` for emergency halt.\n"
         ));
 
+        server.registerPrompt(new McpHttpServer.McpPrompt(
+                "debug_crash",
+                "Run intelligent crash, exception, mixin-conflict, and freeze diagnosis in one turn.",
+                new JsonArray(),
+                pArgs -> singleUserPrompt(
+                        "Diagnose client crashes, recurring exceptions, and freezes using batch_call: " +
+                        "[diagnose_crash(source='auto'), query_error_groups(limit=10, includeContext=true), capture_thread_dump(includeAllThreads=false)]. " +
+                        "Report root cause, suspected mods with evidence, involved mixins, correlated pre-error events/packets, and concrete fixes."
+                )
+        ));
         server.registerPrompt(new McpHttpServer.McpPrompt(
                 "debug_performance",
                 "Diagnose client FPS drops, frame-time spikes, chunk hotspots, and GC/entity bottlenecks in minimal turns.",
@@ -1160,6 +1315,41 @@ public final class McpToolRegistrar {
                     );
                 }
         ));
+    }
+
+    private static JsonObject diagnoseLiveErrors(LogCaptureAppender logAppender, CrashAnalyzer crashAnalyzer, boolean inspectMixins) {
+        if (logAppender == null) {
+            JsonObject empty = new JsonObject();
+            empty.addProperty("ok", true);
+            empty.addProperty("found", false);
+            empty.addProperty("sourceType", "live_errors");
+            empty.addProperty("message", "Log capture not available.");
+            return empty;
+        }
+        java.util.List<LogCaptureAppender.LogEntry> throwableEntries = logAppender.getRecentErrorEntries(5, true);
+        if (!throwableEntries.isEmpty()) {
+            LogCaptureAppender.LogEntry latest = throwableEntries.get(throwableEntries.size() - 1);
+            JsonObject diag = crashAnalyzer.analyzeStacktrace(latest.throwable(), latest.message(), inspectMixins);
+            diag.addProperty("found", true);
+            diag.addProperty("sourceType", "live_errors");
+            diag.addProperty("logId", latest.id());
+            diag.addProperty("timestampMs", latest.timestampMs());
+            diag.addProperty("level", latest.level());
+            diag.addProperty("logger", latest.logger());
+            diag.addProperty("thread", latest.thread());
+            diag.addProperty("logMessage", latest.message());
+            return diag;
+        }
+        java.util.List<LogCaptureAppender.LogEntry> warnOrErr = logAppender.getRecentErrorEntries(5, false);
+        JsonObject empty = new JsonObject();
+        empty.addProperty("ok", true);
+        empty.addProperty("found", false);
+        empty.addProperty("sourceType", "live_errors");
+        empty.addProperty("recentWarnOrErrorCount", warnOrErr.size());
+        empty.addProperty("message", warnOrErr.isEmpty()
+                ? "No live exceptions or WARN/ERROR logs captured in this session."
+                : "No live stacktrace exceptions captured; inspect recent logs via query_error_groups.");
+        return empty;
     }
 
     private static JsonArray promptArgs(String name, String description, boolean required) {

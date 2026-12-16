@@ -42,7 +42,8 @@ public final class EventMonitor {
     private long bufferEpoch = 1L;
     private long evictedCount = 0L;
 
-    private String lastScreenClass = null;
+    private volatile String lastScreenClass = null;
+    private volatile String lastScreenTitle = null;
     private String lastDimension = null;
     private float lastHealth = -1f;
     private boolean lastDead = false;
@@ -118,11 +119,13 @@ public final class EventMonitor {
             JsonObject data = new JsonObject();
             data.addProperty("previous", lastScreenClass);
             data.addProperty("current", screenClass);
-            if (screen != null) {
-                data.addProperty("title", screen.getTitle().getString());
+            String screenTitle = screen != null ? screen.getTitle().getString() : null;
+            if (screenTitle != null) {
+                data.addProperty("title", screenTitle);
             }
             emit("screen_change", data);
             lastScreenClass = screenClass;
+            lastScreenTitle = screenTitle;
         }
 
         LocalPlayer player = mc.player;
@@ -217,6 +220,32 @@ public final class EventMonitor {
         res.addProperty("returned", items.size());
         res.add("events", items);
         return res;
+    }
+
+    public String getLastScreenClass() {
+        return lastScreenClass;
+    }
+
+    public String getLastScreenTitle() {
+        return lastScreenTitle;
+    }
+
+    public JsonArray getRecentCompact(int limit) {
+        int safe = Math.max(1, Math.min(limit <= 0 ? 5 : limit, 20));
+        JsonArray arr = new JsonArray();
+        synchronized (buffer) {
+            int skip = Math.max(0, buffer.size() - safe);
+            int idx = 0;
+            for (ClientEvent ev : buffer) {
+                if (idx++ < skip) continue;
+                JsonObject o = new JsonObject();
+                o.addProperty("id", ev.id());
+                o.addProperty("timestampMs", ev.timestampMs());
+                o.addProperty("type", ev.type());
+                arr.add(o);
+            }
+        }
+        return arr;
     }
 
     public void clear() {

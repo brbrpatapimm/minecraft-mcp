@@ -2,6 +2,15 @@
 
 All notable changes to **Minecraft Universal MCP (Fabric 1.21.11)** are documented in this file.
 
+## [1.6.0] - 2026-12-16
+
+### Intelligent Crash & Bug Diagnosis
+- **Structured Crash & Stacktrace Analyzer (`CrashAnalyzer`)**: Parses Minecraft crash reports (`crash-reports/*.txt`), live log throwables, fingerprinted error groups, and raw stacktraces; extracts root-cause exception chains, deobfuscates Intermediary classes/members via `SymbolResolver`, detects Fabric/SpongeMixin handler frames (`handler$...$<modId>$...`) and `Mixin apply for mod ... failed` errors, cross-checks live applied mixins via `ReflectionInspector`, classifies failure archetypes, ranks `suspectedMods` with evidence/confidence, and emits targeted recommendations.
+- **Error Fingerprinting & Pre-Error Context Correlation (`ErrorFingerprinter`)**: Hooks into `LogCaptureAppender` to deduplicate recurring `WARN`/`ERROR`/`FATAL` logs and exceptions via stable normalized SHA-256 fingerprints, tracking occurrence counts, severity upgrades, suspected mods, and non-blocking snapshots of preceding `EventMonitor` events, `PacketInspector` packets, and active screen state.
+- **Render-Thread Freeze Watchdog & Thread Dumper (`FreezeWatchdog`)**: Tracks `MinecraftMcpMod.onClientTick` heartbeats with a daemon watchdog (`freezeWatchdogEnabled`, `freezeWatchdogThresholdMs=3000` in `McpConfig`) that automatically captures deobfuscated thread dumps, JVM deadlocks, lock owners, and suspected-mod attribution on stalls and emits `client_freeze_detected` events.
+- **New MCP Tools, Prompt & Triage Hook**: Added `diagnose_crash`, `query_error_groups`, `capture_thread_dump`, and prompt `debug_crash` in `McpToolRegistrar`; integrated `query_error_groups` and off-thread `diagnose_crash(source='live_errors')` directly into the single-`batch_call` failure-triage bundle in `scripts/mcp_runner_core.py`.
+- **Tests**: Added `CrashDiagnosisTest.java` (JUnit) and expanded `scripts/test_mcp_contracts.py` for failure-triage crash diagnosis contracts.
+
 ## [1.5.0] - 2026-12-16
 
 ### Architecture Hardening (Phase 1), Universal E2E Testing Engine (Phase 2) & Efficiency Upgrades

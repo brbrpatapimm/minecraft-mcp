@@ -38,6 +38,8 @@ public final class McpConfig {
     public int packetBufferSize = 2000;
     public int eventBufferSize = 2000;
     public int chatBufferSize = 200;
+    public boolean freezeWatchdogEnabled = true;
+    public int freezeWatchdogThresholdMs = 3000;
 
     public static Path getConfigPath() {
         return FabricLoader.getInstance().getConfigDir().resolve(FILE_NAME);

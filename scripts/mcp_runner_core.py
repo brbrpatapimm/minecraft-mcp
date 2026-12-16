@@ -1453,6 +1453,8 @@ class TestRunnerEngine:
                         {"name": "query_logs", "arguments": log_args},
                         {"name": "query_events", "arguments": ev_args},
                         {"name": "query_packets", "arguments": pkt_args},
+                        {"name": "query_error_groups", "arguments": {"limit": 5, "includeContext": True, "includeThrowable": False}},
+                        {"name": "diagnose_crash", "arguments": {"source": "live_errors", "inspectAppliedMixins": False, "includeRawExcerpt": False, "includeRecentFreezes": True}},
                         {"name": "screen_ui", "arguments": {"action": "inspect"}},
                         {"name": "get_snapshot", "arguments": {"compact": True}},
                     ],
@@ -1495,6 +1497,20 @@ class TestRunnerEngine:
                 for p in pkts["packets"][-8:]
                 if isinstance(p, dict)
             ]
+
+        err_groups = triage_by_name.get("query_error_groups")
+        if isinstance(err_groups, dict) and isinstance(err_groups.get("groups"), list) and err_groups["groups"]:
+            evidence["errorGroups"] = err_groups["groups"][:5]
+
+        diag = triage_by_name.get("diagnose_crash")
+        if isinstance(diag, dict) and diag.get("found"):
+            evidence["crashDiagnosis"] = {
+                k: diag.get(k)
+                for k in ("category", "rootCauseClass", "rootCauseMessage", "suspectedMods", "summary", "recommendations")
+                if k in diag
+            }
+        if isinstance(diag, dict) and isinstance(diag.get("recentFreezes"), list) and diag["recentFreezes"]:
+            evidence["recentFreezes"] = diag["recentFreezes"][-3:]
 
         scr = triage_by_name.get("screen_ui")
         if isinstance(scr, dict) and ("hasScreen" in scr or "simpleName" in scr or "open" in scr):

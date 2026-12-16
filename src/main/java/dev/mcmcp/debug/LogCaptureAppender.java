@@ -63,6 +63,7 @@ public final class LogCaptureAppender extends AbstractAppender {
     private long evictedCount = 0L;
     private volatile boolean attached = false;
     private volatile SymbolResolver symbolResolver;
+    private volatile ErrorFingerprinter errorFingerprinter;
 
     public LogCaptureAppender(int maxEntries) {
         super(APPENDER_NAME, null, null, true, Property.EMPTY_ARRAY);
@@ -71,6 +72,14 @@ public final class LogCaptureAppender extends AbstractAppender {
 
     public void setSymbolResolver(SymbolResolver symbolResolver) {
         this.symbolResolver = symbolResolver;
+    }
+
+    public void setErrorFingerprinter(ErrorFingerprinter errorFingerprinter) {
+        this.errorFingerprinter = errorFingerprinter;
+    }
+
+    public ErrorFingerprinter getErrorFingerprinter() {
+        return errorFingerprinter;
     }
 
     public synchronized void attach() {
@@ -126,9 +135,10 @@ public final class LogCaptureAppender extends AbstractAppender {
     }
 
     public LogEntry recordEntry(long timestampMs, String level, String logger, String thread, String message, String throwableStr) {
+        LogEntry entry;
         synchronized (buffer) {
             long id = nextId++;
-            LogEntry entry = new LogEntry(
+            entry = new LogEntry(
                     id,
                     timestampMs,
                     level != null ? level : "INFO",
@@ -142,8 +152,34 @@ public final class LogCaptureAppender extends AbstractAppender {
                 evictedCount++;
             }
             buffer.addLast(entry);
-            return entry;
         }
+        ErrorFingerprinter fp = this.errorFingerprinter;
+        if (fp != null && (entry.throwable() != null || levelRank(entry.level()) >= 4)) {
+            recordFingerprintAsyncSafe(fp, entry);
+        }
+        return entry;
+    }
+
+    private static void recordFingerprintAsyncSafe(ErrorFingerprinter fp, LogEntry entry) {
+        try {
+            fp.record(entry.id(), entry.timestampMs(), entry.level(), entry.logger(), entry.thread(), entry.message(), entry.throwable());
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public List<LogEntry> getRecentErrorEntries(int limit, boolean requireThrowable) {
+        int safe = Math.max(1, Math.min(limit <= 0 ? 10 : limit, 50));
+        Deque<LogEntry> matched = new ArrayDeque<>();
+        synchronized (buffer) {
+            for (LogEntry e : buffer) {
+                boolean hasThrowable = e.throwable() != null && !e.throwable().isBlank();
+                if (requireThrowable && !hasThrowable) continue;
+                if (!hasThrowable && levelRank(e.level()) < 4) continue;
+                if (matched.size() >= safe) matched.removeFirst();
+                matched.addLast(e);
+            }
+        }
+        return List.copyOf(matched);
     }
 
     private BufferIntegrity.BufferSnapshot snapshotLocked() {

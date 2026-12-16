@@ -91,6 +91,20 @@ public final class PacketInspector {
         listeners.remove(listener);
     }
 
+        public JsonArray getRecentCompact(int limit) {
+        int safe = Math.max(1, Math.min(limit <= 0 ? 5 : limit, 20));
+        JsonArray arr = new JsonArray();
+        synchronized (buffer) {
+            int skip = Math.max(0, buffer.size() - safe);
+            int idx = 0;
+            for (PacketRecord rec : buffer) {
+                if (idx++ < skip) continue;
+                arr.add(rec.toJson(false, true));
+            }
+        }
+        return arr;
+    }
+
     public long getLatestId() {
         synchronized (buffer) {
             return Math.max(0L, nextId - 1L);
