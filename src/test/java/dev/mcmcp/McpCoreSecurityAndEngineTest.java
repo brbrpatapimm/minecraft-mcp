@@ -141,8 +141,9 @@ class McpCoreSecurityAndEngineTest {
             assertTrue(initRes.headers().firstValue("Mcp-Session-Id").isPresent());
             JsonObject initJson = JsonParser.parseString(initRes.body()).getAsJsonObject();
             JsonObject initResult = initJson.getAsJsonObject("result");
-            assertEquals("1.4.0", initResult.getAsJsonObject("serverInfo").get("version").getAsString());
+            assertEquals(McpHttpServer.resolveServerVersion(), initResult.getAsJsonObject("serverInfo").get("version").getAsString());
             assertTrue(initResult.has("instructions") && initResult.get("instructions").getAsString().contains("get_snapshot"));
+            assertTrue(initResult.get("instructions").getAsString().contains("diagnose_crash"));
             assertTrue(initResult.get("instructions").getAsString().contains("minecraft://skills"));
             assertTrue(initResult.getAsJsonObject("capabilities").has("resources"));
             assertTrue(initResult.getAsJsonObject("capabilities").has("prompts"));

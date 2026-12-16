@@ -204,7 +204,7 @@ public final class ReflectionInspector {
         // Special class:fqcn[.staticField...] syntax
         if (path.startsWith("class:")) {
             String rest = path.substring("class:".length());
-            // Find the longest valid class name prefix
+            // Find the longest valid class name prefix (supports Intermediary, Mojang/Yarn, and short aliases)
             String[] parts = rest.split("\\.");
             Class<?> foundClass = null;
             int consumed = 0;
@@ -212,10 +212,10 @@ public final class ReflectionInspector {
             for (int i = 0; i < parts.length; i++) {
                 if (i > 0) sb.append('.');
                 sb.append(parts[i]);
-                try {
-                    foundClass = Class.forName(sb.toString(), false, Thread.currentThread().getContextClassLoader());
+                Class<?> candidate = tryLoadClass(sb.toString());
+                if (candidate != null) {
+                    foundClass = candidate;
                     consumed = i + 1;
-                } catch (ClassNotFoundException ignored) {
                 }
             }
             if (foundClass == null) {
@@ -275,7 +275,7 @@ public final class ReflectionInspector {
         return obj;
     }
 
-    private Object readFieldOrIndex(Object target, Class<?> targetClass, String segment) {
+    Object readFieldOrIndex(Object target, Class<?> targetClass, String segment) {
         String fieldName = segment;
         String indexKey = null;
         Matcher m = INDEX_SEGMENT.matcher(segment);
@@ -327,12 +327,31 @@ public final class ReflectionInspector {
         throw new IllegalArgumentException("Cannot index into type " + container.getClass().getName());
     }
 
-    private static Field findField(Class<?> cls, String name) {
+    private Field findField(Class<?> cls, String name) {
         Class<?> cur = cls;
         while (cur != null && cur != Object.class) {
             try {
                 return cur.getDeclaredField(name);
             } catch (NoSuchFieldException ignored) {
+                cur = cur.getSuperclass();
+            }
+        }
+        if (symbolResolver != null) {
+            cur = cls;
+            while (cur != null && cur != Object.class) {
+                String inter = symbolResolver.toIntermediaryField(cur.getName(), name);
+                if (inter != null && !inter.equals(name)) {
+                    try {
+                        return cur.getDeclaredField(inter);
+                    } catch (NoSuchFieldException ignored) {
+                    }
+                }
+                for (Field f : cur.getDeclaredFields()) {
+                    String readable = symbolResolver.toReadableMember(cur.getName(), f.getName());
+                    if (name.equals(readable)) {
+                        return f;
+                    }
+                }
                 cur = cur.getSuperclass();
             }
         }
@@ -378,11 +397,22 @@ public final class ReflectionInspector {
             Map.entry("net.minecraft.world.entity.player.player", "net.minecraft.class_1657")
     );
 
-    private static Class<?> loadClass(String name) {
+    private Class<?> tryLoadClass(String name) {
+        if (name == null || name.isBlank()) return null;
         ClassLoader cl = Thread.currentThread().getContextClassLoader();
+        if (cl == null) cl = ReflectionInspector.class.getClassLoader();
         try {
             return Class.forName(name, false, cl);
         } catch (ClassNotFoundException ignored) {}
+
+        if (symbolResolver != null) {
+            String inter = symbolResolver.toIntermediary(name);
+            if (inter != null && !inter.equals(name)) {
+                try {
+                    return Class.forName(inter, false, cl);
+                } catch (ClassNotFoundException ignored) {}
+            }
+        }
 
         try {
             var resolver = FabricLoader.getInstance().getMappingResolver();
@@ -400,7 +430,13 @@ public final class ReflectionInspector {
                 return Class.forName(alias, false, cl);
             } catch (ClassNotFoundException ignored) {}
         }
-        throw new IllegalArgumentException("Class not found: " + name + " (tip: use Intermediary name like net.minecraft.class_310 or a short alias like Minecraft, Gui, GameRenderer, LevelRenderer, ClientLevel, Connection)");
+        return null;
+    }
+
+    private Class<?> loadClass(String name) {
+        Class<?> cls = tryLoadClass(name);
+        if (cls != null) return cls;
+        throw new IllegalArgumentException("Class not found: " + name + " (tip: use Intermediary name like net.minecraft.class_310, Mojang FQCN like net.minecraft.client.Minecraft, or a short alias like Minecraft, Gui, GameRenderer, LevelRenderer, ClientLevel, Connection)");
     }
 
     private JsonObject inspectClassStaticFields(Class<?> cls, int depth, int maxItems) {
@@ -408,11 +444,15 @@ public final class ReflectionInspector {
         IdentityHashMap<Object, Boolean> visited = new IdentityHashMap<>();
         for (Field f : cls.getDeclaredFields()) {
             if (!Modifier.isStatic(f.getModifiers())) continue;
+            String readableField = symbolResolver.toReadableMember(cls.getName(), f.getName());
+            String key = (readableField != null && !readableField.equals(f.getName()))
+                    ? (readableField + " (" + f.getName() + ")")
+                    : f.getName();
             try {
                 f.setAccessible(true);
-                out.add(f.getName(), serializeObject(f.get(null), Math.max(0, depth - 1), maxItems, false, visited));
+                out.add(key, serializeObject(f.get(null), Math.max(0, depth - 1), maxItems, false, visited));
             } catch (Throwable t) {
-                out.addProperty(f.getName(), "<inaccessible: " + t.getClass().getSimpleName() + ">");
+                out.addProperty(key, "<inaccessible: " + t.getClass().getSimpleName() + ">");
             }
         }
         return out;
@@ -451,7 +491,7 @@ public final class ReflectionInspector {
         return arr;
     }
 
-    private JsonElement serializeObject(Object obj, int depth, int maxItems, boolean includeStatic, IdentityHashMap<Object, Boolean> visited) {
+    JsonElement serializeObject(Object obj, int depth, int maxItems, boolean includeStatic, IdentityHashMap<Object, Boolean> visited) {
         if (obj == null) return JsonNull.INSTANCE;
         if (obj instanceof Number n) return new JsonPrimitive(n);
         if (obj instanceof Boolean b) return new JsonPrimitive(b);
@@ -517,6 +557,10 @@ public final class ReflectionInspector {
 
             JsonObject out = new JsonObject();
             out.addProperty("_type", obj.getClass().getName());
+            String readableType = symbolResolver.toReadable(obj.getClass().getName());
+            if (readableType != null && !readableType.equals(obj.getClass().getName())) {
+                out.addProperty("_readableType", readableType);
+            }
             out.addProperty("_toString", safeToString(obj));
             JsonObject fieldsObj = new JsonObject();
             Class<?> cur = obj.getClass();
@@ -526,7 +570,11 @@ public final class ReflectionInspector {
                     if (fieldCount >= 80) break;
                     boolean isStatic = Modifier.isStatic(f.getModifiers());
                     if (isStatic && !includeStatic) continue;
-                    String key = fieldsObj.has(f.getName()) ? (cur.getSimpleName() + "." + f.getName()) : f.getName();
+                    String readableField = symbolResolver.toReadableMember(cur.getName(), f.getName());
+                    String baseKey = (readableField != null && !readableField.equals(f.getName()))
+                            ? (readableField + " (" + f.getName() + ")")
+                            : f.getName();
+                    String key = fieldsObj.has(baseKey) ? (cur.getSimpleName() + "." + baseKey) : baseKey;
                     try {
                         f.setAccessible(true);
                         Object val = f.get(isStatic ? null : obj);
@@ -577,43 +625,83 @@ public final class ReflectionInspector {
 
             JsonArray configuredMixins = new JsonArray();
             Map<String, String> modByJarName = buildModJarIndex();
+            Map<String, MixinConfigMeta> mixinMetaByClass = new LinkedHashMap<>();
+            Set<String> seenConfigured = new java.util.LinkedHashSet<>();
 
             try {
-                Class<?> mixinsCls = Class.forName("org.spongepowered.asm.mixin.Mixins", false, ReflectionInspector.class.getClassLoader());
-                Method getConfigs = mixinsCls.getMethod("getConfigs");
-                Object configsObj = getConfigs.invoke(null);
-                if (configsObj instanceof Iterable<?> configs) {
-                    for (Object cfgWrapper : configs) {
-                        if (cfgWrapper == null) continue;
-                        String cfgName = invokeNoArgString(cfgWrapper, "getName");
-                        Object rawConfig = invokeNoArg(cfgWrapper, "getConfig");
-                        if (rawConfig == null) continue;
-                        Field mappingField = findDeclaredField(rawConfig.getClass(), "mixinMapping");
-                        if (mappingField == null) continue;
+                List<Object> rawConfigs = collectActiveMixinConfigs();
+                for (Object rawConfig : rawConfigs) {
+                    if (rawConfig == null) continue;
+                    String cfgName = invokeNoArgString(rawConfig, "getName");
+                    String cfgOwnerMod = extractConfigSourceModId(rawConfig, cfgName);
+
+                    // Index all mixin infos from this config so appliedMixins can also resolve ownerMod & config
+                    Field mappingField = findDeclaredField(rawConfig.getClass(), "mixinMapping");
+                    Map<?, ?> mapping = null;
+                    if (mappingField != null) {
                         mappingField.setAccessible(true);
                         Object mapObj = mappingField.get(rawConfig);
-                        if (!(mapObj instanceof Map<?, ?> mapping)) continue;
-
-                        Object listObj = mapping.get(internalName);
-                        if (listObj == null) listObj = mapping.get(dotName);
-                        if (listObj instanceof Iterable<?> mixinInfos) {
-                            for (Object info : mixinInfos) {
-                                if (info == null) continue;
-                                JsonObject mo = new JsonObject();
-                                String mixinClass = invokeNoArgString(info, "getClassName");
-                                mo.addProperty("mixinClass", mixinClass);
-                                mo.addProperty("config", cfgName);
-                                Object prio = invokeNoArg(info, "getPriority");
-                                if (prio instanceof Number n) {
-                                    mo.addProperty("priority", n.intValue());
+                        if (mapObj instanceof Map<?, ?> m) {
+                            mapping = m;
+                            for (Object listVal : m.values()) {
+                                if (listVal instanceof Iterable<?> infos) {
+                                    for (Object info : infos) {
+                                        indexMixinInfoMeta(info, cfgName, cfgOwnerMod, modByJarName, mixinMetaByClass);
+                                    }
                                 }
-                                String ownerMod = resolveOwnerMod(mixinClass, cfgName, modByJarName);
-                                if (ownerMod != null) {
-                                    mo.addProperty("ownerMod", ownerMod);
-                                }
-                                configuredMixins.add(mo);
                             }
                         }
+                    }
+                    Field mixinsField = findDeclaredField(rawConfig.getClass(), "mixins");
+                    Iterable<?> allConfigMixins = null;
+                    if (mixinsField != null) {
+                        mixinsField.setAccessible(true);
+                        Object listObj = mixinsField.get(rawConfig);
+                        if (listObj instanceof Iterable<?> infos) {
+                            allConfigMixins = infos;
+                            for (Object info : infos) {
+                                indexMixinInfoMeta(info, cfgName, cfgOwnerMod, modByJarName, mixinMetaByClass);
+                            }
+                        }
+                    }
+
+                    // Find configured mixins targeting this class
+                    List<Object> targetInfos = new ArrayList<>();
+                    if (mapping != null) {
+                        Object listObj = mapping.get(internalName);
+                        if (listObj == null) listObj = mapping.get(dotName);
+                        if (listObj instanceof Iterable<?> infos) {
+                            for (Object info : infos) { if (info != null) targetInfos.add(info); }
+                        }
+                    }
+                    if (targetInfos.isEmpty() && allConfigMixins != null) {
+                        for (Object info : allConfigMixins) {
+                            if (info != null && mixinTargetsClass(info, internalName, dotName)) {
+                                targetInfos.add(info);
+                            }
+                        }
+                    }
+                    for (Object info : targetInfos) {
+                        String mixinClassRaw = invokeNoArgString(info, "getClassName");
+                        if (mixinClassRaw == null || mixinClassRaw.isBlank()) continue;
+                        String mixinClass = mixinClassRaw.replace('/', '.');
+                        String dedupKey = (cfgName != null ? cfgName : "") + "|" + mixinClass;
+                        if (!seenConfigured.add(dedupKey)) continue;
+                        JsonObject mo = new JsonObject();
+                        mo.addProperty("mixinClass", mixinClass);
+                        if (cfgName != null) mo.addProperty("config", cfgName);
+                        Object prio = invokeNoArg(info, "getPriority");
+                        if (prio instanceof Number n) {
+                            mo.addProperty("priority", n.intValue());
+                        }
+                        MixinConfigMeta meta = mixinMetaByClass.get(mixinClass);
+                        String ownerMod = (meta != null && meta.ownerMod() != null)
+                                ? meta.ownerMod()
+                                : (cfgOwnerMod != null ? cfgOwnerMod : resolveOwnerMod(mixinClass, cfgName, modByJarName));
+                        if (ownerMod != null) {
+                            mo.addProperty("ownerMod", ownerMod);
+                        }
+                        configuredMixins.add(mo);
                     }
                 }
             } catch (Throwable t) {
@@ -631,7 +719,7 @@ public final class ReflectionInspector {
                         String rm = symbolResolver.toReadableMember(dotName, m.getName());
                         if (rm != null && !rm.equals(m.getName())) ann.addProperty("readableMemberName", rm);
                         totalMergedCount++;
-                        recordAppliedMixin(appliedByMixin, ann, modByJarName);
+                        recordAppliedMixin(appliedByMixin, ann, modByJarName, mixinMetaByClass);
                         if (includeMergedMembers) mergedMembers.add(ann);
                     }
                 }
@@ -641,7 +729,7 @@ public final class ReflectionInspector {
                         String rf = symbolResolver.toReadableMember(dotName, f.getName());
                         if (rf != null && !rf.equals(f.getName())) ann.addProperty("readableMemberName", rf);
                         totalMergedCount++;
-                        recordAppliedMixin(appliedByMixin, ann, modByJarName);
+                        recordAppliedMixin(appliedByMixin, ann, modByJarName, mixinMetaByClass);
                         if (includeMergedMembers) mergedMembers.add(ann);
                     }
                 }
@@ -666,8 +754,125 @@ public final class ReflectionInspector {
         });
     }
 
-    private static void recordAppliedMixin(Map<String, JsonObject> appliedByMixin, JsonObject ann, Map<String, String> modByJarName) {
-        String mixinCls = JsonUtil.getString(ann, "mixinClass", "");
+    private record MixinConfigMeta(String configName, String ownerMod, Integer priority) {}
+
+    private static List<Object> collectActiveMixinConfigs() {
+        List<Object> result = new ArrayList<>();
+        IdentityHashMap<Object, Boolean> seen = new IdentityHashMap<>();
+        ClassLoader cl = ReflectionInspector.class.getClassLoader();
+        // 1. Live active & pending configs from MixinEnvironment -> ActiveTransformer -> MixinProcessor
+        try {
+            Class<?> envCls = Class.forName("org.spongepowered.asm.mixin.MixinEnvironment", false, cl);
+            Object env = envCls.getMethod("getCurrentEnvironment").invoke(null);
+            Object transformer = invokeNoArg(env, "getActiveTransformer");
+            if (transformer != null) {
+                Object processor = readFieldValue(transformer, "processor");
+                if (processor == null) {
+                    Object delegate = readFieldValue(transformer, "delegate");
+                    if (delegate != null) processor = readFieldValue(delegate, "processor");
+                }
+                if (processor != null) {
+                    collectConfigsFromField(processor, "configs", result, seen);
+                    collectConfigsFromField(processor, "pendingConfigs", result, seen);
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        // 2. Fallback/union: unvisited configs still in Mixins.getConfigs()
+        try {
+            Class<?> mixinsCls = Class.forName("org.spongepowered.asm.mixin.Mixins", false, cl);
+            Object configsObj = mixinsCls.getMethod("getConfigs").invoke(null);
+            if (configsObj instanceof Iterable<?> configs) {
+                for (Object cfgWrapper : configs) {
+                    if (cfgWrapper == null) continue;
+                    Object rawConfig = invokeNoArg(cfgWrapper, "getConfig");
+                    if (rawConfig != null && seen.put(rawConfig, Boolean.TRUE) == null) {
+                        result.add(rawConfig);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return result;
+    }
+
+    private static void collectConfigsFromField(Object target, String fieldName, List<Object> out, IdentityHashMap<Object, Boolean> seen) {
+        Object val = readFieldValue(target, fieldName);
+        if (val instanceof Iterable<?> iter) {
+            for (Object item : iter) {
+                if (item != null && seen.put(item, Boolean.TRUE) == null) {
+                    out.add(item);
+                }
+            }
+        }
+    }
+
+    private static Object readFieldValue(Object target, String fieldName) {
+        if (target == null) return null;
+        try {
+            Field f = findDeclaredField(target.getClass(), fieldName);
+            if (f == null) return null;
+            f.setAccessible(true);
+            return f.get(target);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static void indexMixinInfoMeta(
+            Object info,
+            String cfgName,
+            String cfgOwnerMod,
+            Map<String, String> modByJarName,
+            Map<String, MixinConfigMeta> out
+    ) {
+        if (info == null) return;
+        String rawName = invokeNoArgString(info, "getClassName");
+        if (rawName == null || rawName.isBlank()) return;
+        String dotName = rawName.replace('/', '.');
+        if (out.containsKey(dotName)) return;
+        Object prioObj = invokeNoArg(info, "getPriority");
+        Integer prio = prioObj instanceof Number n ? n.intValue() : null;
+        String owner = cfgOwnerMod != null ? cfgOwnerMod : resolveOwnerMod(dotName, cfgName, modByJarName);
+        out.put(dotName, new MixinConfigMeta(cfgName, owner, prio));
+    }
+
+    private static boolean mixinTargetsClass(Object info, String internalName, String dotName) {
+        Object targetsObj = invokeNoArg(info, "getTargetClasses");
+        if (targetsObj instanceof Iterable<?> targets) {
+            for (Object t : targets) {
+                if (t == null) continue;
+                String ts = String.valueOf(t);
+                if (internalName.equals(ts) || dotName.equals(ts) || dotName.equals(ts.replace('/', '.'))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String extractConfigSourceModId(Object rawConfig, String cfgName) {
+        try {
+            Object src = invokeNoArg(rawConfig, "getSource");
+            if (src == null) src = readFieldValue(rawConfig, "source");
+            if (src != null) {
+                String srcId = invokeNoArgString(src, "getId");
+                if (srcId != null && !srcId.isBlank() && !srcId.contains("/") && !srcId.contains("\\")) {
+                    return srcId.trim();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return matchModIdFromConfigName(cfgName);
+    }
+
+    private static void recordAppliedMixin(
+            Map<String, JsonObject> appliedByMixin,
+            JsonObject ann,
+            Map<String, String> modByJarName,
+            Map<String, MixinConfigMeta> mixinMetaByClass
+    ) {
+        String mixinCls = JsonUtil.getString(ann, "mixinClass", "").replace('/', '.');
         if (mixinCls.isBlank()) return;
         JsonObject existing = appliedByMixin.get(mixinCls);
         if (existing == null) {
@@ -676,7 +881,14 @@ public final class ReflectionInspector {
             if (ann.has("priority")) {
                 existing.addProperty("priority", ann.get("priority").getAsInt());
             }
-            String ownerMod = resolveOwnerMod(mixinCls, null, modByJarName);
+            MixinConfigMeta meta = mixinMetaByClass.get(mixinCls);
+            String cfgName = meta != null ? meta.configName() : null;
+            if (cfgName != null && !cfgName.isBlank()) {
+                existing.addProperty("config", cfgName);
+            }
+            String ownerMod = (meta != null && meta.ownerMod() != null)
+                    ? meta.ownerMod()
+                    : resolveOwnerMod(mixinCls, cfgName, modByJarName);
             if (ownerMod != null) {
                 existing.addProperty("ownerMod", ownerMod);
             }
@@ -733,51 +945,119 @@ public final class ReflectionInspector {
 
     private static String resolveOwnerMod(String mixinClass, String cfgName, Map<String, String> modByJarName) {
         if (mixinClass != null && !mixinClass.isBlank()) {
+            String dotName = mixinClass.replace('/', '.');
+            // 1. Prefer ClassLoader.getResource(.class) because SpongePowered Mixin rarely loads @Mixin classes into the JVM
             try {
-                Class<?> cls = Class.forName(mixinClass.replace('/', '.'), false, ReflectionInspector.class.getClassLoader());
+                String resPath = dotName.replace('.', '/') + ".class";
+                ClassLoader cl = Thread.currentThread().getContextClassLoader();
+                if (cl == null) cl = ReflectionInspector.class.getClassLoader();
+                java.net.URL url = cl != null ? cl.getResource(resPath) : null;
+                if (url == null && cl != ReflectionInspector.class.getClassLoader()) {
+                    url = ReflectionInspector.class.getClassLoader().getResource(resPath);
+                }
+                if (url != null) {
+                    String fromUrl = extractModIdFromResourceUrl(url.toString(), modByJarName);
+                    if (fromUrl != null) return fromUrl;
+                }
+            } catch (Throwable ignored) {
+            }
+            // 2. Fallback: CodeSource location for already-loaded mixin interfaces/accessors
+            try {
+                Class<?> cls = Class.forName(dotName, false, ReflectionInspector.class.getClassLoader());
                 CodeSource cs = cls.getProtectionDomain() != null ? cls.getProtectionDomain().getCodeSource() : null;
                 if (cs != null && cs.getLocation() != null) {
-                    String rawLoc = cs.getLocation().getPath();
-                    String loc;
-                    try {
-                        loc = java.net.URLDecoder.decode(rawLoc, java.nio.charset.StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
-                    } catch (Throwable ignored) {
-                        loc = rawLoc.toLowerCase(Locale.ROOT);
-                    }
-                    loc = loc.replace('\\', '/');
-                    int lastSlash = loc.lastIndexOf('/');
-                    String locFile = lastSlash >= 0 ? loc.substring(lastSlash + 1) : loc;
-                    if (!locFile.isEmpty()) {
-                        String direct = modByJarName.get(locFile);
-                        if (direct != null) {
-                            return direct;
-                        }
-                    }
-                    for (Map.Entry<String, String> e : modByJarName.entrySet()) {
-                        String key = e.getKey();
-                        if (key.length() >= 4 && loc.endsWith("/" + key)) {
-                            return e.getValue();
-                        }
-                    }
+                    String fromLoc = extractModIdFromResourceUrl(cs.getLocation().toString(), modByJarName);
+                    if (fromLoc != null) return fromLoc;
                 }
             } catch (Throwable ignored) {
             }
         }
-        if (cfgName != null) {
-            String base = cfgName.toLowerCase(Locale.ROOT)
-                    .replace(".client.mixins.json", "")
-                    .replace(".mixins.json", "")
-                    .replace("-mixins.json", "")
-                    .replace(".json", "");
-            for (ModContainer mod : FabricLoader.getInstance().getAllMods()) {
-                String id = mod.getMetadata().getId();
-                String idLower = id.toLowerCase(Locale.ROOT);
-                if (idLower.equals(base) || base.startsWith(idLower + ".") || base.startsWith(idLower + "-") || base.startsWith(idLower + "_")) {
-                    return id;
+        return matchModIdFromConfigName(cfgName);
+    }
+
+    static String extractModIdFromResourceUrl(String urlStr, Map<String, String> modByJarName) {
+        if (urlStr == null || urlStr.isBlank() || modByJarName == null || modByJarName.isEmpty()) return null;
+        String decoded;
+        try {
+            decoded = java.net.URLDecoder.decode(urlStr, java.nio.charset.StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
+        } catch (Throwable ignored) {
+            decoded = urlStr.toLowerCase(Locale.ROOT);
+        }
+        decoded = decoded.replace('\\', '/');
+        // Handle jar:file:/.../mod.jar!/... and nested JiJ jar segments from innermost outward
+        String[] bangParts = decoded.split("!/");
+        int lastJarIdx = bangParts.length > 1 ? bangParts.length - 2 : 0;
+        for (int i = lastJarIdx; i >= 0; i--) {
+            String seg = bangParts[i];
+            int slash = seg.lastIndexOf('/');
+            String fileName = slash >= 0 ? seg.substring(slash + 1) : seg;
+            if (!fileName.isEmpty()) {
+                String direct = modByJarName.get(fileName);
+                if (direct != null) return direct;
+            }
+            for (Map.Entry<String, String> e : modByJarName.entrySet()) {
+                String key = e.getKey();
+                if (key.length() >= 4 && (seg.endsWith("/" + key) || seg.equals(key))) {
+                    return e.getValue();
                 }
             }
         }
         return null;
+    }
+
+    private static String matchModIdFromConfigName(String cfgName) {
+        if (cfgName == null || cfgName.isBlank()) return null;
+        try {
+            List<String> ids = new ArrayList<>();
+            for (ModContainer mod : FabricLoader.getInstance().getAllMods()) {
+                ids.add(mod.getMetadata().getId());
+            }
+            return matchModIdFromConfigName(cfgName, ids);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    static String matchModIdFromConfigName(String cfgName, Iterable<String> modIds) {
+        if (cfgName == null || cfgName.isBlank() || modIds == null) return null;
+        String filePart = cfgName.replace('\\', '/');
+        int lastSlash = filePart.lastIndexOf('/');
+        if (lastSlash >= 0) filePart = filePart.substring(lastSlash + 1);
+        String base = filePart.toLowerCase(Locale.ROOT)
+                .replace(".client.mixins.json", "")
+                .replace(".mixins.json", "")
+                .replace("-mixins.json", "")
+                .replace("_mixins.json", "")
+                .replace("mixins.", "")
+                .replace(".json", "");
+        String baseNorm = base.replace('_', '-');
+
+        // Pass 1: exact match takes strict precedence over shorter prefixes (e.g. sodium-extra vs sodium)
+        for (String id : modIds) {
+            if (id == null || id.isBlank()) continue;
+            String idLower = id.toLowerCase(Locale.ROOT);
+            String idNorm = idLower.replace('_', '-');
+            if (idLower.equals(base) || idNorm.equals(baseNorm)) {
+                return id;
+            }
+        }
+        // Pass 2: longest delimited prefix match
+        String bestId = null;
+        int bestLen = -1;
+        for (String id : modIds) {
+            if (id == null || id.isBlank()) continue;
+            String idLower = id.toLowerCase(Locale.ROOT);
+            String idNorm = idLower.replace('_', '-');
+            boolean prefixMatch = base.startsWith(idLower + ".")
+                    || base.startsWith(idLower + "-")
+                    || base.startsWith(idLower + "_")
+                    || baseNorm.startsWith(idNorm + "-");
+            if (prefixMatch && idLower.length() > bestLen) {
+                bestLen = idLower.length();
+                bestId = id;
+            }
+        }
+        return bestId;
     }
 
     private static Object invokeNoArg(Object target, String methodName) {

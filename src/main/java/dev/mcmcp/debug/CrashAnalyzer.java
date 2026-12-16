@@ -2,6 +2,7 @@ package dev.mcmcp.debug;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
+import dev.mcmcp.core.JsonUtil;
 import net.fabricmc.loader.api.FabricLoader;
 import net.fabricmc.loader.api.ModContainer;
 import net.fabricmc.loader.api.metadata.ModMetadata;
@@ -351,7 +352,7 @@ public final class CrashAnalyzer {
                     if (readable != null) clue.addProperty("readableTargetClass", readable);
                     targetMinecraftClasses.add(targetCls.replace('/', '.'));
                 }
-                mixinClues.add(clue);
+                addUniqueMixinClue(mixinClues, clue);
                 addSuspect(suspects, modId, 100, "mixin_apply_error", cfg + ":" + mixinClass);
             } else {
                 Matcher bracketMixin = MIXIN_BRACKET_MOD_PATTERN.matcher(trimmed);
@@ -366,7 +367,7 @@ public final class CrashAnalyzer {
                     clue.addProperty("modId", modId);
                     clue.addProperty("config", cfg);
                     clue.addProperty("mixinClass", mixinClass);
-                    mixinClues.add(clue);
+                    addUniqueMixinClue(mixinClues, clue);
                     if (isBlameableModId(modId, mods)) {
                         addSuspect(suspects, modId, 100, "mixin_apply_error", cfg + ":" + mixinClass);
                     }
@@ -401,7 +402,7 @@ public final class CrashAnalyzer {
                         clue.addProperty("readableTargetClass", frame.readableClassName());
                     }
                     clue.addProperty("handlerMethod", frame.methodName());
-                    mixinClues.add(clue);
+                    addUniqueMixinClue(mixinClues, clue);
                     addSuspect(suspects, frame.mixinModHint(), 95, "mixin_handler_method",
                             (frame.readableClassName() != null ? frame.readableClassName() : frame.className()) + "." + frame.methodName());
                     targetMinecraftClasses.add(frame.className());
@@ -827,12 +828,51 @@ public final class CrashAnalyzer {
         }
         return recs;
     }
+    private static void addUniqueMixinClue(List<JsonObject> list, JsonObject clue) {
+        String type = JsonUtil.getString(clue, "type", "");
+        String modId = JsonUtil.getString(clue, "modId", "").toLowerCase(Locale.ROOT);
+        String config = JsonUtil.getString(clue, "config", "").toLowerCase(Locale.ROOT);
+        String mixinClass = JsonUtil.getString(clue, "mixinClass", "").toLowerCase(Locale.ROOT);
+        String targetClass = JsonUtil.getString(clue, "targetClass", "").toLowerCase(Locale.ROOT);
+        String handlerMethod = JsonUtil.getString(clue, "handlerMethod", "").toLowerCase(Locale.ROOT);
+
+        for (JsonObject existing : list) {
+            if (!type.equals(JsonUtil.getString(existing, "type", ""))) continue;
+            if (!modId.equals(JsonUtil.getString(existing, "modId", "").toLowerCase(Locale.ROOT))) continue;
+            if (!config.equals(JsonUtil.getString(existing, "config", "").toLowerCase(Locale.ROOT))) continue;
+            if (!mixinClass.equals(JsonUtil.getString(existing, "mixinClass", "").toLowerCase(Locale.ROOT))) continue;
+            if (!handlerMethod.equals(JsonUtil.getString(existing, "handlerMethod", "").toLowerCase(Locale.ROOT))) continue;
+
+            String existingTarget = JsonUtil.getString(existing, "targetClass", "").toLowerCase(Locale.ROOT);
+            if (existingTarget.equals(targetClass) || targetClass.isEmpty()) {
+                return;
+            }
+            if (existingTarget.isEmpty()) {
+                existing.add("targetClass", clue.get("targetClass"));
+                if (!existing.has("readableTargetClass") && clue.has("readableTargetClass")) {
+                    existing.add("readableTargetClass", clue.get("readableTargetClass"));
+                }
+                return;
+            }
+        }
+        list.add(clue);
+    }
 
     private static void addSuspect(Map<String, SuspectAccumulator> map, String modId, int points, String reasonType, String detail) {
         if (modId == null || modId.isBlank()) return;
         String key = modId.toLowerCase(Locale.ROOT);
         SuspectAccumulator acc = map.computeIfAbsent(key, k -> new SuspectAccumulator(modId));
-        acc.score = Math.min(100, Math.max(acc.score, points) + (acc.evidence.isEmpty() ? 0 : Math.min(15, points / 4)));
+        if ("applied_mixin_on_stack_target".equals(reasonType)) {
+            if (!acc.hasActiveEvidence) {
+                acc.score = acc.score == 0 ? Math.min(45, points) : Math.min(45, acc.score + 3);
+            } else if (!acc.passiveCorroborated) {
+                acc.score = Math.min(100, acc.score + 5);
+                acc.passiveCorroborated = true;
+            }
+        } else {
+            acc.hasActiveEvidence = true;
+            acc.score = Math.min(100, Math.max(acc.score, points) + (acc.evidence.isEmpty() ? 0 : Math.min(15, points / 4)));
+        }
         if (acc.evidence.size() < 5) {
             acc.evidence.add(reasonType + ": " + detail);
         }
@@ -846,6 +886,8 @@ public final class CrashAnalyzer {
     private static final class SuspectAccumulator {
         final String modId;
         int score = 0;
+        boolean hasActiveEvidence = false;
+        boolean passiveCorroborated = false;
         final Set<String> evidence = new LinkedHashSet<>();
 
         SuspectAccumulator(String modId) {

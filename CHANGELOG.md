@@ -2,6 +2,16 @@
 
 All notable changes to **Minecraft Universal MCP (Fabric 1.21.11)** are documented in this file.
 
+## [1.6.2] - 2026-12-16
+
+### Deep Smoke-Test Logic Fixes & Runtime Hardening
+- **Live Mixin Config & Owner Resolution (`ReflectionInspector`)**: Read active/pending `MixinConfig` entries from `MixinEnvironment -> ActiveTransformer -> MixinProcessor` (solving `configuredMixinCount: 0` after startup queue drain), extract mod IDs from `IMixinConfig.getSource()`, resolve unloaded `@Mixin` classes via `ClassLoader.getResource(.class)` (including nested JiJ JAR segments), and prioritize exact + longest-prefix matches in `matchModIdFromConfigName()` (fixing `sodium-extra` vs `sodium`).
+- **Intermediary-Aware Object Inspection (`ReflectionInspector`, `SymbolResolver`)**: Added reverse field/method lookup (`toIntermediaryField`, `toIntermediaryMethods`) so `inspect_object("minecraft.player"|"minecraft.options")` and `class:<MojangFQCN>` resolve seamlessly in production Intermediary runtimes, with readable `_readableType` and `readableName (field_xxx)` field annotations.
+- **Rhino Production Auto-Symbolization (`ScriptEngineService`)**: Added `SymbolizedWrapFactory` / `SymbolizedNativeJavaObject` with defense-in-depth `isClassAllowed` guards so `run_script` / `manage_scripts` can access Mojang field & method names (e.g. `mc.player.getName().getString()`) in Intermediary production while preserving `ClassShutter` sandbox isolation.
+- **Crash Diagnosis Precision (`CrashAnalyzer`)**: Deduplicated identical `mixinClues` (preventing spurious `"Multiple mixin clues detected"` warnings) and capped passive `applied_mixin_on_stack_target` accumulation at score `45` (`low` confidence) so shared-class mixins do not overshadow active crash suspects.
+- **Snapshot Projection, Dynamic Versioning & Strict Enum Validation (`McpToolRegistrar`, `VisualOverlayRenderer`, `McpHttpServer`, `McpSkillRegistry`)**: Auto-enabled `hud`, `recentErrors`, `inventory`, and `nearbyEntities` when requested in `get_snapshot(sections=[...])`; exposed dynamic mod version in `get_status`, `initialize.serverInfo`, discovery files, and skill index; aligned `set_overlay` `kind`/`ttlMs` parameters; rejected invalid enum values strictly across `query_logs`, `set_overlay`, `clear_overlay`, `diagnose_crash`, and `query_error_groups`.
+- **Tests**: Added `LogicFixesRegressionTest.java` and expanded `CrashDiagnosisTest.java` and `McpCoreSecurityAndEngineTest.java`.
+
 ## [1.6.1] - 2026-12-16
 
 ### Live-Audit Bug Fixes & Ergonomics

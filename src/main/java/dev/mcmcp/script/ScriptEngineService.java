@@ -13,6 +13,7 @@ import dev.mcmcp.debug.LogCaptureAppender;
 import dev.mcmcp.debug.MetricsProfiler;
 import dev.mcmcp.debug.PacketInspector;
 import dev.mcmcp.debug.ReflectionInspector;
+import dev.mcmcp.debug.SymbolResolver;
 import dev.mcmcp.debug.VisualOverlayRenderer;
 import dev.mcmcp.scan.GuiInspector;
 import dev.mcmcp.scan.WorldScanner;
@@ -23,11 +24,13 @@ import org.mozilla.javascript.Context;
 import org.mozilla.javascript.ContextFactory;
 import org.mozilla.javascript.Function;
 import org.mozilla.javascript.NativeArray;
+import org.mozilla.javascript.NativeJavaObject;
 import org.mozilla.javascript.NativeObject;
 import org.mozilla.javascript.Script;
 import org.mozilla.javascript.Scriptable;
 import org.mozilla.javascript.ScriptableObject;
 import org.mozilla.javascript.Undefined;
+import org.mozilla.javascript.WrapFactory;
 import org.mozilla.javascript.Wrapper;
 
 import java.util.ArrayDeque;
@@ -128,6 +131,104 @@ public final class ScriptEngineService {
             if (elapsed > scx.timeoutMs) {
                 throw new SecurityException("Script aborted: exceeded timeout (" + scx.timeoutMs + " ms).");
             }
+        }
+    }
+
+    private static final class SymbolizedWrapFactory extends WrapFactory {
+        private final SymbolResolver resolver;
+
+        SymbolizedWrapFactory(SymbolResolver resolver) {
+            this.resolver = resolver;
+        }
+
+        @Override
+        public Scriptable wrapAsJavaObject(Context cx, Scriptable scope, Object javaObject, Class<?> staticType) {
+            if (resolver != null && javaObject != null && isClassAllowed(javaObject.getClass().getName())) {
+                return new SymbolizedNativeJavaObject(scope, javaObject, staticType, resolver);
+            }
+            return super.wrapAsJavaObject(cx, scope, javaObject, staticType);
+        }
+    }
+
+    private static final class SymbolizedNativeJavaObject extends NativeJavaObject {
+        private final SymbolResolver resolver;
+
+        SymbolizedNativeJavaObject(Scriptable scope, Object javaObject, Class<?> staticType, SymbolResolver resolver) {
+            super(scope, javaObject, staticType);
+            this.resolver = resolver;
+        }
+
+        @Override
+        public boolean has(String name, Scriptable start) {
+            if (super.has(name, start)) return true;
+            return resolveIntermediaryMember(name, start) != null;
+        }
+
+        @Override
+        public Object get(String name, Scriptable start) {
+            Object direct = super.get(name, start);
+            if (direct != NOT_FOUND) return direct;
+            String mapped = resolveIntermediaryMember(name, start);
+            if (mapped != null) {
+                return super.get(mapped, start);
+            }
+            return NOT_FOUND;
+        }
+
+        @Override
+        public void put(String name, Scriptable start, Object value) {
+            if (super.has(name, start)) {
+                super.put(name, start, value);
+                return;
+            }
+            String mapped = resolveIntermediaryField(name, start);
+            if (mapped != null) {
+                super.put(mapped, start, value);
+                return;
+            }
+            super.put(name, start, value);
+        }
+
+        private String resolveIntermediaryField(String name, Scriptable start) {
+            Object target = this.javaObject;
+            if (resolver == null || target == null || name == null || name.isEmpty()) return null;
+            Class<?> cur = target.getClass();
+            while (cur != null && cur != Object.class) {
+                if (isClassAllowed(cur.getName())) {
+                    String interField = resolver.toIntermediaryField(cur.getName(), name);
+                    if (interField != null && !interField.equals(name) && super.has(interField, start)) {
+                        return interField;
+                    }
+                }
+                cur = cur.getSuperclass();
+            }
+            return null;
+        }
+
+        private String resolveIntermediaryMember(String name, Scriptable start) {
+            Object target = this.javaObject;
+            if (resolver == null || target == null || name == null || name.isEmpty()) return null;
+            String field = resolveIntermediaryField(name, start);
+            if (field != null) return field;
+            java.util.ArrayDeque<Class<?>> queue = new java.util.ArrayDeque<>();
+            java.util.Set<Class<?>> visited = new java.util.HashSet<>();
+            queue.add(target.getClass());
+            while (!queue.isEmpty()) {
+                Class<?> cur = queue.poll();
+                if (cur == null || cur == Object.class || !visited.add(cur)) continue;
+                if (isClassAllowed(cur.getName())) {
+                    for (String interMethod : resolver.toIntermediaryMethods(cur.getName(), name)) {
+                        if (!interMethod.equals(name) && super.has(interMethod, start)) {
+                            return interMethod;
+                        }
+                    }
+                }
+                if (cur.getSuperclass() != null) queue.add(cur.getSuperclass());
+                for (Class<?> iface : cur.getInterfaces()) {
+                    queue.add(iface);
+                }
+            }
+            return null;
         }
     }
 
@@ -465,6 +566,7 @@ public final class ScriptEngineService {
             enrichedCtx.addProperty("runCount", ps.runCount + 1);
             enrichedCtx.addProperty("timestampMs", t0);
 
+            attachSymbolWrapFactory(cx);
             Scriptable scope = cx.initSafeStandardObjects();
             populateScope(scope, mc, consoleOut);
             Object jsCtx = jsonToJs(cx, scope, enrichedCtx);
@@ -501,6 +603,16 @@ public final class ScriptEngineService {
     }
 
     public JsonObject evaluateIsolated(String code, int timeoutMs, long maxInstructions) {
+        return evaluateIsolated(code, timeoutMs, maxInstructions, Map.of(), null);
+    }
+
+    public JsonObject evaluateIsolated(
+            String code,
+            int timeoutMs,
+            long maxInstructions,
+            Map<String, Object> extraGlobals,
+            SymbolResolver testResolver
+    ) {
         long t0 = System.currentTimeMillis();
         List<String> consoleOutput = new ArrayList<>();
         SandboxContext cx = (SandboxContext) contextFactory.enterContext();
@@ -510,9 +622,18 @@ public final class ScriptEngineService {
             cx.executedInstructions = 0;
             cx.maxInstructions = Math.max(10_000, maxInstructions);
             cx.safetyGuard = safetyGuard;
+            SymbolResolver resolver = testResolver != null ? testResolver : (reflection != null ? reflection.getSymbolResolver() : null);
+            if (resolver != null) {
+                cx.setWrapFactory(new SymbolizedWrapFactory(resolver));
+            }
 
             Scriptable scope = cx.initSafeStandardObjects();
             ScriptableObject.putProperty(scope, "console", Context.javaToJS(new ConsoleBridge(consoleOutput), scope));
+            if (extraGlobals != null) {
+                for (Map.Entry<String, Object> entry : extraGlobals.entrySet()) {
+                    ScriptableObject.putProperty(scope, entry.getKey(), Context.javaToJS(entry.getValue(), scope));
+                }
+            }
             Object rawResult = evaluateCode(cx, scope, code);
 
             JsonObject res = new JsonObject();
@@ -528,7 +649,6 @@ public final class ScriptEngineService {
             Context.exit();
         }
     }
-
     public JsonObject execute(String code, int timeoutMsOverride) {
         if (!config.allowScripts) {
             throw new IllegalStateException("Script execution is disabled in config/mcmcp.json (allowScripts=false)");
@@ -558,6 +678,7 @@ public final class ScriptEngineService {
             cx.executedInstructions = 0;
             cx.maxInstructions = Math.max(50_000, config.scriptInstructionLimit);
             cx.safetyGuard = safetyGuard;
+            attachSymbolWrapFactory(cx);
 
             Scriptable scope = cx.initSafeStandardObjects();
             Minecraft mc = Minecraft.getInstance();
@@ -581,7 +702,14 @@ public final class ScriptEngineService {
         }
     }
 
-        private void populateScope(Scriptable scope, Minecraft mc, List<String> consoleOutput) {
+    private void attachSymbolWrapFactory(Context cx) {
+        SymbolResolver resolver = reflection != null ? reflection.getSymbolResolver() : null;
+        if (resolver != null) {
+            cx.setWrapFactory(new SymbolizedWrapFactory(resolver));
+        }
+    }
+
+    private void populateScope(Scriptable scope, Minecraft mc, List<String> consoleOutput) {
         ScriptableObject.putProperty(scope, "mc", Context.javaToJS(mc, scope));
         ScriptableObject.putProperty(scope, "player", Context.javaToJS(mc != null ? mc.player : null, scope));
         ScriptableObject.putProperty(scope, "level", Context.javaToJS(mc != null ? mc.level : null, scope));

@@ -23,8 +23,7 @@ public final class McpSkillRegistry {
 
     public static void registerAll(McpHttpServer server) {
         Map<String, SkillDoc> skills = buildSkills();
-
-        StringBuilder indexMd = new StringBuilder("# Minecraft MCP v1.4 — Skill Mapping Index\n\n");
+        StringBuilder indexMd = new StringBuilder("# Minecraft MCP v").append(McpHttpServer.resolveServerVersion()).append(" — Skill Mapping Index\n\n");
         indexMd.append("Read a specific skill URI via `resources/read` only when needed to keep context compact.\n\n");
         for (SkillDoc doc : skills.values()) {
             indexMd.append("- `").append(doc.uri()).append("` — **").append(doc.title()).append("**: ").append(doc.summary()).append("\n");
@@ -127,9 +126,10 @@ public final class McpSkillRegistry {
                 """
                 # Skill: Live Rhino JS Prototyping
                 1. **Globals**: `mc, player, level, screen, world, gui, packets, events, logs, profiler, overlay, reflect, console`.
-                2. **Persistent Hooks**: `manage_scripts(action="register", id="...", trigger="tick"|"packet", intervalTicks=20, budgetMs=15, code="...")`.
-                3. **Enriched `ctx`**: Always contains `{scriptId, trigger, tick, runCount, timestampMs}` (+ packet fields on `packet` trigger).
-                4. **Sandbox Rules**: `java.lang.Runtime`, `Process*`, `Class`, `ClassLoader`, `java.lang.reflect.*`, `java.io.File`, `java.net.*` are blocked. Always stop test scripts with `manage_scripts(action="stop", id="...")`.
+                2. **Intermediary Auto-Resolution**: Mojang/readable Minecraft field & method names (e.g. `mc.player`, `mc.options`, `player.getName().getString()`) are automatically resolved via `SymbolResolver` in Intermediary production runtimes; raw Intermediary names and MCP helpers (`world`, `gui`, `reflect`) also work directly.
+                3. **Persistent Hooks**: `manage_scripts(action="register", id="...", trigger="tick"|"packet", intervalTicks=20, budgetMs=15, code="...")`.
+                4. **Enriched `ctx`**: Always contains `{scriptId, trigger, tick, runCount, timestampMs}` (+ packet fields on `packet` trigger).
+                5. **Sandbox Rules**: `java.lang.Runtime`, `Process*`, `Class`, `ClassLoader`, `java.lang.reflect.*`, `java.io.File`, `java.net.*` are blocked. Always stop test scripts with `manage_scripts(action="stop", id="...")`.
                 """
         ));
 

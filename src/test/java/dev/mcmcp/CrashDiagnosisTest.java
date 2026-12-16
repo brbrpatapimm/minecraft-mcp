@@ -262,10 +262,68 @@ class CrashDiagnosisTest {
 
         JsonObject res = analyzer.analyzeCrashReportText(report, "crash-test.txt", false, true);
         assertEquals("MIXIN_CONFLICT_OR_INJECTION", res.get("category").getAsString());
-        assertTrue(res.get("mixinClueCount").getAsInt() >= 1);
+        assertEquals(1, res.get("mixinClueCount").getAsInt());
         assertEquals("rainremove", res.getAsJsonArray("suspectedMods").get(0).getAsJsonObject().get("modId").getAsString());
         assertTrue(inspectedTargets.contains("net.minecraft.class_9976"));
         assertFalse(res.getAsJsonObject("systemDetails").has("Fabric Mods"));
+    }
+
+    @Test
+    void crashAnalyzerDeduplicatesIdenticalMixinCluesAcrossRepeatedLines() {
+        CrashAnalyzer analyzer = new CrashAnalyzer(new SymbolResolver(), List.of(
+                new CrashAnalyzer.ModDescriptor("rainremove", "Rain Remove", "1.0.0", List.of("rainremove.jar"), List.of("com.rainremove."))
+        ), null);
+
+        String report = """
+                ---- Minecraft Crash Report ----
+                Description: Initializing game
+
+                org.spongepowered.asm.mixin.transformer.throwables.MixinTransformerError: An unexpected critical error was encountered
+                Caused by: org.spongepowered.asm.mixin.injection.throwables.InvalidInjectionException: [INJECT_PREPARE_LEGACY -> rainremove.client.mixins.json:WeatherRenderingMixin from mod rainremove -> Validate]
+                Caused by: org.spongepowered.asm.mixin.injection.throwables.InvalidInjectionException: [INJECT_PREPARE_LEGACY -> rainremove.client.mixins.json:WeatherRenderingMixin from mod rainremove -> Validate]
+                \tat org.spongepowered.asm.mixin.injection.selectors.TargetSelectors.validate(TargetSelectors.java:423)
+                """;
+
+        JsonObject res = analyzer.analyzeCrashReportText(report, "crash-dup.txt", false, false);
+        assertEquals(1, res.get("mixinClueCount").getAsInt());
+        String recs = res.getAsJsonArray("recommendations").toString();
+        assertFalse(recs.contains("Multiple mixin clues detected"), "Duplicate clues must not trigger multi-mixin warning: " + recs);
+    }
+
+    @Test
+    void crashAnalyzerCapsPassiveAppliedMixinSuspectScore() {
+        CrashAnalyzer analyzer = new CrashAnalyzer(new SymbolResolver(), List.of(
+                new CrashAnalyzer.ModDescriptor("rainremove", "Rain Remove", "1.0.0", List.of("rainremove.jar"), List.of("com.rainremove.")),
+                new CrashAnalyzer.ModDescriptor("sodium", "Sodium", "0.6.0", List.of("sodium.jar"), List.of("net.caffeinemc."))
+        ), cls -> {
+            JsonObject res = new JsonObject();
+            JsonArray arr = new JsonArray();
+            for (int i = 0; i < 6; i++) {
+                JsonObject m = new JsonObject();
+                m.addProperty("ownerMod", "sodium");
+                m.addProperty("mixinClass", "net.caffeinemc.Mixin" + i);
+                arr.add(m);
+            }
+            res.add("appliedMixins", arr);
+            return res;
+        });
+
+        String report = """
+                ---- Minecraft Crash Report ----
+                Description: Initializing game
+
+                java.lang.RuntimeException: Mixin transformation of net.minecraft.class_9976 failed
+                Caused by: org.spongepowered.asm.mixin.injection.throwables.InvalidInjectionException: [INJECT_PREPARE_LEGACY -> rainremove.client.mixins.json:WeatherRenderingMixin from mod rainremove -> Validate]
+                \tat org.spongepowered.asm.mixin.injection.selectors.TargetSelectors.validate(TargetSelectors.java:423)
+                """;
+
+        JsonObject res = analyzer.analyzeCrashReportText(report, "crash-passive.txt", false, true);
+        JsonArray suspects = res.getAsJsonArray("suspectedMods");
+        assertEquals("rainremove", suspects.get(0).getAsJsonObject().get("modId").getAsString());
+        JsonObject sodium = suspects.get(1).getAsJsonObject();
+        assertEquals("sodium", sodium.get("modId").getAsString());
+        assertTrue(sodium.get("score").getAsInt() <= 45, "Passive applied mixins must stay capped <=45, got: " + sodium);
+        assertEquals("low", sodium.get("confidence").getAsString());
     }
 
 }

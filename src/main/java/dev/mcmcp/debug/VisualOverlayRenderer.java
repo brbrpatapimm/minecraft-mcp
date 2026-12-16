@@ -69,8 +69,13 @@ public final class VisualOverlayRenderer {
 
     public JsonObject setOverlay(JsonObject args) {
         String id = JsonUtil.getString(args, "id", "ov_" + System.nanoTime());
-        String typeStr = JsonUtil.getString(args, "type", "box").toUpperCase();
-        long durationMs = JsonUtil.getInt(args, "durationMs", 15000);
+        String rawKind = (args != null && args.has("kind"))
+                ? JsonUtil.getString(args, "kind", "box")
+                : JsonUtil.getString(args, "type", "box");
+        String typeStr = rawKind.trim().toUpperCase(java.util.Locale.ROOT);
+        long durationMs = (args != null && args.has("ttlMs"))
+                ? JsonUtil.getInt(args, "ttlMs", 10000)
+                : JsonUtil.getInt(args, "durationMs", 10000);
         long expiresAt = durationMs <= 0 ? Long.MAX_VALUE : System.currentTimeMillis() + durationMs;
         int color = parseColor(JsonUtil.getString(args, "color", "#FF00E5FF"), 0xFF00E5FF);
         int fill = parseColor(JsonUtil.getString(args, "fillColor", "#3300E5FF"), 0x00000000);
@@ -82,16 +87,24 @@ public final class VisualOverlayRenderer {
             hudLines.put(id, new HudEntry(id, text, color, expiresAt));
             JsonObject res = JsonUtil.ok("HUD overlay updated");
             res.addProperty("id", id);
+            res.addProperty("kind", "hud");
             return res;
         }
 
         ShapeType type = switch (typeStr) {
+            case "BOX", "" -> ShapeType.BOX;
             case "LINE" -> ShapeType.LINE;
             case "ARROW" -> ShapeType.ARROW;
             case "POINT" -> ShapeType.POINT;
             case "TEXT", "LABEL", "TEXT3D" -> ShapeType.TEXT3D;
-            default -> ShapeType.BOX;
+            default -> null;
         };
+        if (type == null) {
+            return JsonUtil.error(
+                    "Invalid overlay kind '" + rawKind + "'. Valid values: box, line, arrow, point, text3d, hud.",
+                    "Pass kind='hud' for 2D HUD text lines or one of box/line/arrow/point/text3d for 3D world gizmos."
+            );
+        }
 
         double x1 = JsonUtil.getDouble(args, "x", JsonUtil.getDouble(args, "minX", JsonUtil.getDouble(args, "x1", 0)));
         double y1 = JsonUtil.getDouble(args, "y", JsonUtil.getDouble(args, "minY", JsonUtil.getDouble(args, "y1", 0)));
@@ -101,13 +114,14 @@ public final class VisualOverlayRenderer {
         double z2 = JsonUtil.getDouble(args, "maxZ", JsonUtil.getDouble(args, "z2", z1 + 1.0));
         String text = JsonUtil.getString(args, "text", "");
 
-        if (!args.has("fillColor") && type == ShapeType.BOX) {
+        if ((args == null || !args.has("fillColor")) && type == ShapeType.BOX) {
             fill = (color & 0x00FFFFFF) | 0x33000000;
         }
 
         shapes.put(id, new ShapeOverlay(id, type, x1, y1, z1, x2, y2, z2, text, color, fill, width, alwaysOnTop, expiresAt));
         JsonObject res = JsonUtil.ok("3D overlay set");
         res.addProperty("id", id);
+        res.addProperty("kind", type.name().toLowerCase(java.util.Locale.ROOT));
         res.addProperty("type", type.name());
         res.addProperty("activeShapes", shapes.size());
         return res;

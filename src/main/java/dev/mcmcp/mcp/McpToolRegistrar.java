@@ -82,9 +82,24 @@ public final class McpToolRegistrar {
                 args -> {
                     boolean compact = JsonUtil.getBool(args, "compact", false);
                     JsonObject scanArgs = args;
-                    if (compact && (args == null || !args.has("maxEntities"))) {
+                    java.util.Set<String> requestedSections = new java.util.HashSet<>();
+                    if (args != null && args.has("sections") && args.get("sections").isJsonArray()) {
+                        for (JsonElement se : args.getAsJsonArray("sections")) {
+                            if (se != null && se.isJsonPrimitive()) {
+                                String s = se.getAsString();
+                                if (s != null && !s.isBlank()) requestedSections.add(s);
+                            }
+                        }
+                    }
+                    if (compact && !requestedSections.contains("nearbyEntities") && (args == null || !args.has("maxEntities"))) {
                         scanArgs = args != null ? args.deepCopy() : new JsonObject();
                         scanArgs.addProperty("maxEntities", 0);
+                    }
+                    if (requestedSections.contains("inventory") && (args == null || !args.has("includeInventory"))) {
+                        if (scanArgs == args) {
+                            scanArgs = args != null ? args.deepCopy() : new JsonObject();
+                        }
+                        scanArgs.addProperty("includeInventory", true);
                     }
                     JsonObject snap = worldScanner.getCompactSnapshot(scanArgs);
                     JsonObject mcp = new JsonObject();
@@ -94,7 +109,8 @@ public final class McpToolRegistrar {
                     mcp.addProperty("packetCaptureEnabled", packetInspector.isCaptureEnabled());
                     mcp.addProperty("allowInputSimulation", config.allowInputSimulation);
                     snap.add("mcp", mcp);
-                    if (JsonUtil.getBool(args, "includeHud", false) && hudScanner != null) {
+                    boolean defaultHud = requestedSections.contains("hud");
+                    if (JsonUtil.getBool(args, "includeHud", defaultHud) && hudScanner != null) {
                         JsonObject hud = hudScanner.getHudContext(JsonUtil.schema(Map.of()));
                         JsonObject compactHud = new JsonObject();
                         if (hud.has("latestChatSeq")) compactHud.add("latestChatSeq", hud.get("latestChatSeq"));
@@ -111,7 +127,7 @@ public final class McpToolRegistrar {
                         compactHud.add("recentChat", hudScanner.getRecentChat(5, 0L, ""));
                         snap.add("hud", compactHud);
                     }
-                    boolean defaultErrs = !compact;
+                    boolean defaultErrs = !compact || requestedSections.contains("recentErrors");
                     if (JsonUtil.getBool(args, "includeRecentErrors", defaultErrs)) {
                         JsonObject errLogs = logAppender.query("WARN", "", "", 0L, 5, true);
                         if (errLogs.has("entries")) {
@@ -133,23 +149,16 @@ public final class McpToolRegistrar {
                     }
                     long sinceSeq = getLong(args, "sinceSeq", 0L);
                     JsonObject out = worldScanner.applySnapshotDelta(snap, sinceSeq);
-                    if (args != null && args.has("sections") && args.get("sections").isJsonArray()) {
-                        JsonArray secArr = args.getAsJsonArray("sections");
-                        if (!secArr.isEmpty()) {
-                            java.util.Set<String> keep = new java.util.HashSet<>(java.util.List.of("ok", "seq", "inWorld", "fps", "delta", "changed", "unchangedKeys"));
-                            for (JsonElement se : secArr) {
-                                if (se != null && se.isJsonPrimitive()) {
-                                    keep.add(se.getAsString());
-                                }
+                    if (!requestedSections.isEmpty()) {
+                        java.util.Set<String> keep = new java.util.HashSet<>(java.util.List.of("ok", "seq", "inWorld", "fps", "delta", "changed", "unchangedKeys"));
+                        keep.addAll(requestedSections);
+                        JsonObject filtered = new JsonObject();
+                        for (Map.Entry<String, JsonElement> e : out.entrySet()) {
+                            if (keep.contains(e.getKey())) {
+                                filtered.add(e.getKey(), e.getValue());
                             }
-                            JsonObject filtered = new JsonObject();
-                            for (Map.Entry<String, JsonElement> e : out.entrySet()) {
-                                if (keep.contains(e.getKey())) {
-                                    filtered.add(e.getKey(), e.getValue());
-                                }
-                            }
-                            return filtered;
                         }
+                        return filtered;
                     }
                     return out;
                 },
@@ -287,6 +296,7 @@ public final class McpToolRegistrar {
                 args -> {
                     JsonObject res = new JsonObject();
                     res.addProperty("ok", true);
+                    res.addProperty("version", McpHttpServer.resolveServerVersion());
                     res.addProperty("minecraftVersion", SharedConstants.getCurrentVersion().name());
                     res.addProperty("endpoint", server.getEndpointUrl());
                     res.addProperty("toolCount", server.getToolCount());
@@ -514,18 +524,31 @@ public final class McpToolRegistrar {
                         entry("clear", JsonUtil.prop("boolean", "Clear live log buffer instead of querying (default: false)"))
                 ),
                 args -> {
-                    if ("crash_reports".equalsIgnoreCase(JsonUtil.getString(args, "source", "live"))) {
+                    String source = JsonUtil.getString(args, "source", "live").trim();
+                    if ("crash_reports".equalsIgnoreCase(source)) {
                         return logAppender.readCrashReports(
                                 JsonUtil.getInt(args, "limit", 3),
                                 JsonUtil.getInt(args, "maxChars", 4000)
+                        );
+                    }
+                    if (!"live".equalsIgnoreCase(source)) {
+                        return JsonUtil.error(
+                                "Invalid log source '" + source + "'. Valid values: live, crash_reports.",
+                                "Use source='live' for captured Log4j2 logs or source='crash_reports' for crash report files."
                         );
                     }
                     if (JsonUtil.getBool(args, "clear", false)) {
                         logAppender.clear();
                         return JsonUtil.ok("Log capture buffer cleared.");
                     }
+                    String minLevel = JsonUtil.getString(args, "minLevel", "INFO").trim().toUpperCase(java.util.Locale.ROOT);
+                    if (!java.util.Set.of("TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL").contains(minLevel)) {
+                        return JsonUtil.error(
+                                "Invalid minLevel '" + minLevel + "'. Valid values: TRACE, DEBUG, INFO, WARN, ERROR, FATAL."
+                        );
+                    }
                     return logAppender.query(
-                            JsonUtil.getString(args, "minLevel", "INFO"),
+                            minLevel,
                             JsonUtil.getString(args, "logger", ""),
                             JsonUtil.getString(args, "regex", ""),
                             getLong(args, "sinceId", -1L),
@@ -551,7 +574,12 @@ public final class McpToolRegistrar {
                         entry("includeRecentFreezes", JsonUtil.prop("boolean", "Attach recent FreezeWatchdog incidents if any (default: true)"))
                 ),
                 args -> {
-                    String source = JsonUtil.getString(args, "source", "auto").toLowerCase();
+                    String source = JsonUtil.getString(args, "source", "auto").trim().toLowerCase(java.util.Locale.ROOT);
+                    if (!java.util.Set.of("auto", "crash_report", "live_errors", "stacktrace").contains(source)) {
+                        return JsonUtil.error(
+                                "Invalid source '" + source + "'. Valid values: auto, crash_report, live_errors, stacktrace."
+                        );
+                    }
                     String fileName = JsonUtil.getString(args, "fileName", "");
                     String fingerprint = JsonUtil.getString(args, "fingerprint", "");
                     String rawStack = JsonUtil.getString(args, "stacktrace", "");
@@ -638,8 +666,16 @@ public final class McpToolRegistrar {
                         res.add("group", grp);
                         return res;
                     }
+                    String minLevel = JsonUtil.getString(args, "minLevel", "WARN").trim().toUpperCase(java.util.Locale.ROOT);
+                    if (!java.util.Set.of("WARN", "ERROR", "FATAL").contains(minLevel)) {
+                        return JsonUtil.error("Invalid minLevel '" + minLevel + "'. Valid values: WARN, ERROR, FATAL.");
+                    }
+                    String sortBy = JsonUtil.getString(args, "sortBy", "lastSeen").trim();
+                    if (!"lastSeen".equalsIgnoreCase(sortBy) && !"count".equalsIgnoreCase(sortBy)) {
+                        return JsonUtil.error("Invalid sortBy '" + sortBy + "'. Valid values: lastSeen, count.");
+                    }
                     return errorFingerprinter.query(
-                            JsonUtil.getString(args, "minLevel", "WARN"),
+                            minLevel,
                             JsonUtil.getInt(args, "minCount", 1),
                             JsonUtil.getString(args, "search", ""),
                             JsonUtil.getString(args, "sortBy", "lastSeen"),
@@ -853,9 +889,12 @@ public final class McpToolRegistrar {
                         entry("id", JsonUtil.prop("string", "Overlay ID to remove when action=clear (omit to clear all)"))
                 ),
                 args -> {
-                    String action = JsonUtil.getString(args, "action", "clear").toLowerCase();
+                    String action = JsonUtil.getString(args, "action", "clear").trim().toLowerCase(java.util.Locale.ROOT);
                     if ("list".equals(action)) {
                         return overlay.listOverlays();
+                    }
+                    if (!"clear".equals(action) && !"clear_all".equals(action)) {
+                        return JsonUtil.error("Invalid action '" + action + "'. Valid values: clear, clear_all, list.");
                     }
                     if ("clear_all".equals(action) || !args.has("id") || JsonUtil.getString(args, "id", "").isBlank()) {
                         overlay.clearAll();
@@ -1159,7 +1198,7 @@ public final class McpToolRegistrar {
         // 5. Sandboxed Live JS Scripting
         server.registerTool(new McpTool(
                 "run_script",
-                "Execute one-shot sandboxed JavaScript (Rhino) on the Minecraft client thread with built-in globals: mc, player, level, screen, world, gui, packets, events, logs, profiler, overlay, reflect, console. Guarded by hardened ClassShutter, instruction quota, and timeout.",
+                "Execute one-shot sandboxed JavaScript (Rhino) on the Minecraft client thread with built-in globals: mc, player, level, screen, world, gui, packets, events, logs, profiler, overlay, reflect, console. Mojang/readable field & method names (e.g. mc.player, player.getName()) are auto-resolved via SymbolResolver in Intermediary production runtimes; raw Intermediary names also work. Guarded by hardened ClassShutter, instruction quota, and timeout.",
                 JsonUtil.schema(
                         mapOf(
                                 entry("code", JsonUtil.prop("string", "JavaScript source code to evaluate; the last expression value is returned as JSON.")),

@@ -77,6 +77,8 @@ public final class SymbolResolver {
     private final Map<String, String> extraNamedToIntermediary = new ConcurrentHashMap<>();
     private final Map<String, String> extraMembersToNamed = new ConcurrentHashMap<>();
     private final Map<String, String> extraQualifiedMembersToNamed = new ConcurrentHashMap<>();
+    private final Map<String, String> extraQualifiedNamedFieldsToIntermediary = new ConcurrentHashMap<>();
+    private final Map<String, String> extraQualifiedNamedMethodsToIntermediary = new ConcurrentHashMap<>();
     private volatile boolean externalLoaded = false;
     private volatile String externalSource = "built-in-core";
     private final Path customMappingPath;
@@ -133,6 +135,44 @@ public final class SymbolResolver {
 
         ensureExternalLoaded();
         return extraNamedToIntermediary.get(normalized);
+    }
+
+    /**
+     * Resolves a readable Mojang/Yarn field name on a given owner class (Intermediary or readable) to its Intermediary field name.
+     */
+    public String toIntermediaryField(String ownerClass, String readableFieldName) {
+        if (ownerClass == null || ownerClass.isBlank() || readableFieldName == null || readableFieldName.isBlank()) {
+            return null;
+        }
+        ensureExternalLoaded();
+        String ownerNorm = ownerClass.trim().replace('/', '.');
+        String direct = extraQualifiedNamedFieldsToIntermediary.get(ownerNorm + "#" + readableFieldName);
+        if (direct != null) return direct;
+        String interOwner = toIntermediary(ownerNorm);
+        if (interOwner != null && !interOwner.equals(ownerNorm)) {
+            return extraQualifiedNamedFieldsToIntermediary.get(interOwner + "#" + readableFieldName);
+        }
+        return null;
+    }
+
+    /**
+     * Resolves a readable Mojang/Yarn method name on a given owner class (Intermediary or readable) to candidate Intermediary method names.
+     */
+    public java.util.List<String> toIntermediaryMethods(String ownerClass, String readableMethodName) {
+        if (ownerClass == null || ownerClass.isBlank() || readableMethodName == null || readableMethodName.isBlank()) {
+            return java.util.List.of();
+        }
+        ensureExternalLoaded();
+        String ownerNorm = ownerClass.trim().replace('/', '.');
+        String raw = extraQualifiedNamedMethodsToIntermediary.get(ownerNorm + "#" + readableMethodName);
+        if (raw == null) {
+            String interOwner = toIntermediary(ownerNorm);
+            if (interOwner != null && !interOwner.equals(ownerNorm)) {
+                raw = extraQualifiedNamedMethodsToIntermediary.get(interOwner + "#" + readableMethodName);
+            }
+        }
+        if (raw == null || raw.isEmpty()) return java.util.List.of();
+        return java.util.List.of(raw.split(","));
     }
 
     /**
@@ -240,6 +280,7 @@ public final class SymbolResolver {
                         currentOwnerInter = null;
                     }
                 } else if (line.startsWith("\tf\t") || line.startsWith("\tm\t")) {
+                    boolean isField = line.startsWith("\tf\t");
                     String[] p = line.split("\t");
                     // \t f \t desc \t ns0 \t ns1 ...
                     if (p.length > 3 + Math.max(interIdx, namedIdx)) {
@@ -249,6 +290,20 @@ public final class SymbolResolver {
                             extraMembersToNamed.putIfAbsent(inter, named);
                             if (currentOwnerInter != null && !currentOwnerInter.isEmpty()) {
                                 extraQualifiedMembersToNamed.putIfAbsent(currentOwnerInter + "#" + inter, named);
+                                if (isField) {
+                                    extraQualifiedNamedFieldsToIntermediary.putIfAbsent(currentOwnerInter + "#" + named, inter);
+                                } else {
+                                    extraQualifiedNamedMethodsToIntermediary.merge(
+                                            currentOwnerInter + "#" + named,
+                                            inter,
+                                            (existing, incoming) -> {
+                                                for (String part : existing.split(",")) {
+                                                    if (part.equals(incoming)) return existing;
+                                                }
+                                                return existing + "," + incoming;
+                                            }
+                                    );
+                                }
                             }
                         }
                     }

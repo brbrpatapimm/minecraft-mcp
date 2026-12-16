@@ -40,7 +40,8 @@ public final class McpHttpServer {
     private static final Logger LOGGER = LoggerFactory.getLogger("mcmcp");
     private static final String PROTOCOL_VERSION = "2025-03-26";
     private static final String SERVER_NAME = "minecraft-universal-mcp";
-    private static final String SERVER_VERSION = "1.4.0";
+    private static final String FALLBACK_SERVER_VERSION = "1.6.2";
+    private static final String SERVER_VERSION = resolveServerVersion();
     public static final int MAX_BODY_BYTES = 2 * 1024 * 1024;
     private static final int MAX_SESSIONS = 128;
     private static final long SESSION_TTL_MS = 3_600_000L;
@@ -475,10 +476,11 @@ public final class McpHttpServer {
                 serverInfo.addProperty("version", SERVER_VERSION);
                 result.add("serverInfo", serverInfo);
                 result.addProperty("instructions",
-                        "Universal Minecraft 1.21.11 Fabric Client MCP v1.4. " +
+                        "Universal Minecraft 1.21.11 Fabric Client MCP v" + SERVER_VERSION + ". " +
                         "FAST START: Call get_snapshot first (sinceSeq delta mode & includeHud=true). " +
                         "EFFICIENCY: batch_call (max 15/RTT), wait_for (zero-polling), get_hud_context, local_map, move_to(pathfind=true), watch_blocks (tick block diff), screen_ui (mod GUI widgets), list_registry, session_control, record_actions, send_chat(localOnly=true), capture_screenshot(marks=true), query_logs(source='crash_reports'). " +
-                        "REFLECTION: inspect_class & inspect_mixins accept short aliases and auto-symbolize Intermediary names. " +
+                        "DIAGNOSIS: diagnose_crash (crash reports/live errors/stacktrace + Mixin blame), query_error_groups (deduped exceptions), capture_thread_dump (freeze watchdog & deadlocks). " +
+                        "REFLECTION: inspect_class, inspect_object & inspect_mixins accept Mojang/Yarn/Intermediary names and auto-symbolize Intermediary members. " +
                         McpSkillRegistry.COMPACT_SKILL_INDEX + " " +
                         "SAFETY: readOnlyHint=true tools never mutate state. Press F9 or safety_control(action='stop') for instant kill switch.");
 
@@ -786,5 +788,19 @@ public final class McpHttpServer {
         try (OutputStream os = exchange.getResponseBody()) {
             os.write(bytes);
         }
+    }
+
+    public static String resolveServerVersion() {
+        try {
+            var opt = net.fabricmc.loader.api.FabricLoader.getInstance().getModContainer("mcmcp");
+            if (opt.isPresent()) {
+                String friendly = opt.get().getMetadata().getVersion().getFriendlyString();
+                if (friendly != null && !friendly.isBlank() && !"${version}".equals(friendly)) {
+                    return friendly;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return FALLBACK_SERVER_VERSION;
     }
 }
