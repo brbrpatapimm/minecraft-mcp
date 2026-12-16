@@ -21,7 +21,10 @@ import java.util.Map;
 public final class RegistryInspector {
 
     public JsonObject listRegistry(JsonObject args) {
-        String registryName = JsonUtil.getString(args, "registry", "list").toLowerCase(Locale.ROOT).trim();
+                String registryName = JsonUtil.getString(args, "registry", "list").toLowerCase(Locale.ROOT).trim();
+        if (registryName.startsWith("minecraft:")) {
+            registryName = registryName.substring("minecraft:".length());
+        }
         String namespace = JsonUtil.getString(args, "namespace", "").toLowerCase(Locale.ROOT).trim();
         String query = JsonUtil.getString(args, "query", "").toLowerCase(Locale.ROOT).trim();
         int limit = Math.max(1, Math.min(JsonUtil.getInt(args, "limit", 100), 500));

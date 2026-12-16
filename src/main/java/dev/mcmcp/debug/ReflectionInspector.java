@@ -711,14 +711,20 @@ public final class ReflectionInspector {
         try {
             for (ModContainer mod : FabricLoader.getInstance().getAllMods()) {
                 String modId = mod.getMetadata().getId();
-                for (var root : mod.getRootPaths()) {
-                    map.put(root.toString().toLowerCase(Locale.ROOT), modId);
-                }
-                mod.getOrigin().getPaths().forEach(p -> {
-                    if (p.getFileName() != null) {
-                        map.put(p.getFileName().toString().toLowerCase(Locale.ROOT), modId);
+                try {
+                    if (mod.getOrigin() != null && "PATH".equals(mod.getOrigin().getKind().name())) {
+                        for (var p : mod.getOrigin().getPaths()) {
+                            if (p != null && p.getFileName() != null) {
+                                String fileName = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                                if (fileName.length() >= 4 && !"/".equals(fileName) && !"\\".equals(fileName)) {
+                                    map.putIfAbsent(fileName, modId);
+                                }
+                            }
+                        }
                     }
-                });
+                } catch (Throwable ignored) {
+                    // Nested/JiJ or synthetic origins do not expose filesystem paths
+                }
             }
         } catch (Throwable ignored) {
         }
@@ -731,9 +737,25 @@ public final class ReflectionInspector {
                 Class<?> cls = Class.forName(mixinClass.replace('/', '.'), false, ReflectionInspector.class.getClassLoader());
                 CodeSource cs = cls.getProtectionDomain() != null ? cls.getProtectionDomain().getCodeSource() : null;
                 if (cs != null && cs.getLocation() != null) {
-                    String loc = cs.getLocation().getPath().toLowerCase(Locale.ROOT);
+                    String rawLoc = cs.getLocation().getPath();
+                    String loc;
+                    try {
+                        loc = java.net.URLDecoder.decode(rawLoc, java.nio.charset.StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
+                    } catch (Throwable ignored) {
+                        loc = rawLoc.toLowerCase(Locale.ROOT);
+                    }
+                    loc = loc.replace('\\', '/');
+                    int lastSlash = loc.lastIndexOf('/');
+                    String locFile = lastSlash >= 0 ? loc.substring(lastSlash + 1) : loc;
+                    if (!locFile.isEmpty()) {
+                        String direct = modByJarName.get(locFile);
+                        if (direct != null) {
+                            return direct;
+                        }
+                    }
                     for (Map.Entry<String, String> e : modByJarName.entrySet()) {
-                        if (loc.endsWith("/" + e.getKey()) || loc.contains(e.getKey())) {
+                        String key = e.getKey();
+                        if (key.length() >= 4 && loc.endsWith("/" + key)) {
                             return e.getValue();
                         }
                     }
@@ -743,12 +765,15 @@ public final class ReflectionInspector {
         }
         if (cfgName != null) {
             String base = cfgName.toLowerCase(Locale.ROOT)
+                    .replace(".client.mixins.json", "")
                     .replace(".mixins.json", "")
                     .replace("-mixins.json", "")
                     .replace(".json", "");
             for (ModContainer mod : FabricLoader.getInstance().getAllMods()) {
-                if (mod.getMetadata().getId().equalsIgnoreCase(base)) {
-                    return mod.getMetadata().getId();
+                String id = mod.getMetadata().getId();
+                String idLower = id.toLowerCase(Locale.ROOT);
+                if (idLower.equals(base) || base.startsWith(idLower + ".") || base.startsWith(idLower + "-") || base.startsWith(idLower + "_")) {
+                    return id;
                 }
             }
         }

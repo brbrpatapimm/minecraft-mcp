@@ -169,7 +169,8 @@ public final class WorldScanner {
         double radius = Math.min(256.0, Math.max(1.0, JsonUtil.getDouble(args, "radius", 32.0)));
         String typeFilter = JsonUtil.getString(args, "type", "").toLowerCase(Locale.ROOT);
         String nameFilter = JsonUtil.getString(args, "name", "").toLowerCase(Locale.ROOT);
-        int maxResults = Math.min(500, Math.max(1, JsonUtil.getInt(args, "maxResults", 100)));
+        int rawMaxEntities = args != null && args.has("maxResults") ? JsonUtil.getInt(args, "maxResults", 100) : JsonUtil.getInt(args, "limit", 100);
+        int maxResults = Math.min(500, Math.max(1, rawMaxEntities));
         boolean includePlayer = JsonUtil.getBool(args, "includeSelf", false);
 
         return dispatcher.call(() -> {
@@ -223,7 +224,8 @@ public final class WorldScanner {
         String blockFilter = JsonUtil.getString(args, "block", "").toLowerCase(Locale.ROOT);
         boolean onlyBlockEntities = JsonUtil.getBool(args, "onlyBlockEntities", false);
         boolean includeAir = JsonUtil.getBool(args, "includeAir", false);
-        int maxResults = Math.min(1000, Math.max(1, JsonUtil.getInt(args, "maxResults", 150)));
+        int rawMaxBlocks = args != null && args.has("maxResults") ? JsonUtil.getInt(args, "maxResults", 150) : JsonUtil.getInt(args, "limit", 150);
+        int maxResults = Math.min(1000, Math.max(1, rawMaxBlocks));
         boolean hasCenter = args.has("x") && args.has("y") && args.has("z");
 
         return dispatcher.call(() -> {

@@ -202,4 +202,70 @@ class CrashDiagnosisTest {
         assertTrue(dump.has("renderThread"));
         assertTrue(dump.getAsJsonObject("renderThread").getAsJsonArray("frames").size() > 0);
     }
+
+    @Test
+    void errorFingerprinterSortsDescendingByLastSeenAndCountAndNormalizesHexIds() {
+        ErrorFingerprinter fp = new ErrorFingerprinter(64);
+        // Group A: oldest, count=1
+        fp.record(1L, 1000L, "WARN", "LoggerA", "Render thread", "Startup warning A", null);
+        // Group B: middle timestamp, count=5 (varying prefixed hex IDs must collapse into 1 group)
+        fp.record(2L, 2000L, "WARN", "net.minecraft.class_269", "Render thread", "Requested creation of existing team 'cnpc_7fffbff9'", null);
+        fp.record(3L, 2010L, "WARN", "net.minecraft.class_269", "Render thread", "Requested creation of existing team 'cnpc_7fffbff6'", null);
+        fp.record(4L, 2020L, "WARN", "net.minecraft.class_269", "Render thread", "Requested creation of existing team 'cnpc_7fffbfe4'", null);
+        fp.record(5L, 2030L, "WARN", "net.minecraft.class_269", "Render thread", "Requested creation of existing team 'cnpc_7fffbff3'", null);
+        fp.record(6L, 2040L, "WARN", "net.minecraft.class_269", "Render thread", "Requested creation of existing team 'cnpc_7fffbf24'", null);
+        // Group C: newest timestamp, count=2
+        fp.record(7L, 3000L, "ERROR", "LoggerC", "Render thread", "Latest error C", null);
+        fp.record(8L, 3050L, "ERROR", "LoggerC", "Render thread", "Latest error C", null);
+
+        JsonObject byLastSeen = fp.query("WARN", 1, "", "lastSeen", 10, false, false);
+        assertEquals(3, byLastSeen.get("totalGroups").getAsInt());
+        JsonArray seenArr = byLastSeen.getAsJsonArray("groups");
+        assertEquals(3050L, seenArr.get(0).getAsJsonObject().get("lastSeenMs").getAsLong());
+        assertEquals(2040L, seenArr.get(1).getAsJsonObject().get("lastSeenMs").getAsLong());
+        assertEquals(1000L, seenArr.get(2).getAsJsonObject().get("lastSeenMs").getAsLong());
+
+        JsonObject byCount = fp.query("WARN", 1, "", "count", 10, false, false);
+        JsonArray countArr = byCount.getAsJsonArray("groups");
+        assertEquals(5L, countArr.get(0).getAsJsonObject().get("count").getAsLong());
+        assertEquals(2L, countArr.get(1).getAsJsonObject().get("count").getAsLong());
+        assertEquals(1L, countArr.get(2).getAsJsonObject().get("count").getAsLong());
+    }
+
+    @Test
+    void crashAnalyzerExtractsBracketMixinClueAndTransformationTarget() {
+        List<String> inspectedTargets = new java.util.ArrayList<>();
+        CrashAnalyzer analyzer = new CrashAnalyzer(new SymbolResolver(), List.of(
+                new CrashAnalyzer.ModDescriptor("rainremove", "Rain Remove", "1.0.0", List.of("rainremove.jar"), List.of("com.rainremove."))
+        ), cls -> {
+            inspectedTargets.add(cls);
+            JsonObject res = new JsonObject();
+            res.add("appliedMixins", new JsonArray());
+            return res;
+        });
+
+        String report = """
+                ---- Minecraft Crash Report ----
+                Time: 2026-12-12 01:26:25
+                Description: Initializing game
+
+                java.lang.RuntimeException: Mixin transformation of net.minecraft.class_9976 failed
+                \tat net.fabricmc.loader.impl.launch.knot.KnotClassDelegate.getPostMixinClassByteArray(KnotClassDelegate.java:441)
+                Caused by: org.spongepowered.asm.mixin.injection.throwables.InvalidInjectionException: Critical injection failure: [INJECT_PREPARE_LEGACY -> rainremove.client.mixins.json:WeatherRenderingMixin from mod rainremove -> Validate]
+                \tat org.spongepowered.asm.mixin.injection.selectors.TargetSelectors.validate(TargetSelectors.java:423)
+
+                -- System Details --
+                Details:
+                \tMinecraft Version: 1.21.11
+                \tFabric Mods:
+                """;
+
+        JsonObject res = analyzer.analyzeCrashReportText(report, "crash-test.txt", false, true);
+        assertEquals("MIXIN_CONFLICT_OR_INJECTION", res.get("category").getAsString());
+        assertTrue(res.get("mixinClueCount").getAsInt() >= 1);
+        assertEquals("rainremove", res.getAsJsonArray("suspectedMods").get(0).getAsJsonObject().get("modId").getAsString());
+        assertTrue(inspectedTargets.contains("net.minecraft.class_9976"));
+        assertFalse(res.getAsJsonObject("systemDetails").has("Fabric Mods"));
+    }
+
 }

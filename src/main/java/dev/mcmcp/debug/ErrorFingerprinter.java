@@ -29,6 +29,8 @@ public final class ErrorFingerprinter {
 
     private static final Pattern UUID_PATTERN = Pattern.compile("[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
     private static final Pattern HEX_ADDR_PATTERN = Pattern.compile("@[0-9a-fA-F]{4,}");
+    private static final Pattern HEX_LITERAL_PATTERN = Pattern.compile("\\b0x[0-9a-fA-F]{4,}\\b");
+    private static final Pattern PREFIXED_HEX_ID_PATTERN = Pattern.compile("(?<=[_:\\-])(?=[0-9a-fA-F]*\\d)[0-9a-fA-F]{6,}(?=\\b|['\"\\s,.;:)\\]])");
     private static final Pattern NUMBER_PATTERN = Pattern.compile("-?\\b\\d+(?:\\.\\d+)?\\b");
     private static final Pattern FRAME_PATTERN = Pattern.compile("^\\s*at\\s+(?:[A-Za-z0-9_.$@/\\-]+/)?([A-Za-z0-9_.$]+)\\.([A-Za-z0-9_$<>]+)\\(");
     private static final Pattern LAMBDA_SUFFIX_PATTERN = Pattern.compile("\\$\\$Lambda[\\w$/\\-]+");
@@ -149,17 +151,20 @@ public final class ErrorFingerprinter {
         String needle = (search == null || search.isBlank()) ? null : search.toLowerCase(Locale.ROOT);
         String sort = (sortBy == null || sortBy.isBlank()) ? "lastSeen" : sortBy.toLowerCase(Locale.ROOT);
 
-        List<ErrorGroup> snapshot;
+        List<GroupSnapshot> snapshot;
         long totalOcc;
         int totalGrp;
         synchronized (groups) {
-            snapshot = new ArrayList<>(groups.values());
+            snapshot = new ArrayList<>(groups.size());
+            for (ErrorGroup g : groups.values()) {
+                snapshot.add(g.snapshot(symbolResolver, includeContext, includeThrowable));
+            }
             totalOcc = totalOccurrences;
             totalGrp = groups.size();
         }
 
-        List<ErrorGroup> filtered = new ArrayList<>();
-        for (ErrorGroup g : snapshot) {
+        List<GroupSnapshot> filtered = new ArrayList<>();
+        for (GroupSnapshot g : snapshot) {
             if (severityRank(g.level) < minRank) continue;
             if (g.count < safeMinCount) continue;
             if (needle != null) {
@@ -174,17 +179,17 @@ public final class ErrorFingerprinter {
         }
 
         if ("count".equals(sort)) {
-            filtered.sort(Comparator.comparingLong((ErrorGroup g) -> g.count).reversed()
-                    .thenComparingLong((ErrorGroup g) -> g.lastSeenMs).reversed());
+            filtered.sort(Comparator.comparingLong((GroupSnapshot g) -> g.count).reversed()
+                    .thenComparing(Comparator.comparingLong((GroupSnapshot g) -> g.lastSeenMs).reversed()));
         } else {
-            filtered.sort(Comparator.comparingLong((ErrorGroup g) -> g.lastSeenMs).reversed()
-                    .thenComparingLong((ErrorGroup g) -> g.count).reversed());
+            filtered.sort(Comparator.comparingLong((GroupSnapshot g) -> g.lastSeenMs).reversed()
+                    .thenComparing(Comparator.comparingLong((GroupSnapshot g) -> g.count).reversed()));
         }
 
         JsonArray arr = new JsonArray();
         int count = Math.min(filtered.size(), safeLimit);
         for (int i = 0; i < count; i++) {
-            arr.add(filtered.get(i).toJson(symbolResolver, includeContext, includeThrowable));
+            arr.add(filtered.get(i).json);
         }
 
         JsonObject res = new JsonObject();
@@ -241,6 +246,8 @@ public final class ErrorFingerprinter {
         if (message == null || message.isBlank()) return "";
         String s = UUID_PATTERN.matcher(message).replaceAll("<UUID>");
         s = HEX_ADDR_PATTERN.matcher(s).replaceAll("@<HEX>");
+        s = HEX_LITERAL_PATTERN.matcher(s).replaceAll("0x<HEX>");
+        s = PREFIXED_HEX_ID_PATTERN.matcher(s).replaceAll("<HEX>");
         s = NUMBER_PATTERN.matcher(s).replaceAll("<N>");
         s = s.replaceAll("\\s+", " ").trim();
         return truncate(s, 180);
@@ -287,6 +294,18 @@ public final class ErrorFingerprinter {
         return s.length() <= max ? s : s.substring(0, max) + "...";
     }
 
+    private record GroupSnapshot(
+            String fingerprint,
+            String level,
+            String logger,
+            String exceptionClass,
+            long count,
+            long lastSeenMs,
+            String sampleMessage,
+            List<String> suspectedMods,
+            JsonObject json
+    ) {}
+
     private static final class ErrorGroup {
         final String fingerprint;
         final String signatureKey;
@@ -312,6 +331,21 @@ public final class ErrorFingerprinter {
             this.exceptionClass = exceptionClass;
             this.firstSeenMs = firstSeenMs;
             this.lastSeenMs = firstSeenMs;
+        }
+
+        GroupSnapshot snapshot(SymbolResolver resolver, boolean includeContext, boolean includeThrowable) {
+            List<String> suspectsCopy = suspectedMods != null ? List.copyOf(suspectedMods) : List.of();
+            return new GroupSnapshot(
+                    fingerprint,
+                    level,
+                    logger,
+                    exceptionClass,
+                    count,
+                    lastSeenMs,
+                    sampleMessage,
+                    suspectsCopy,
+                    toJson(resolver, includeContext, includeThrowable)
+            );
         }
 
         JsonObject toJson(SymbolResolver resolver, boolean includeContext, boolean includeThrowable) {

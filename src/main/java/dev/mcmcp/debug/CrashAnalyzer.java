@@ -94,6 +94,14 @@ public final class CrashAnalyzer {
             "Mixin\\s+apply\\s+for\\s+mod\\s+([a-z0-9_\\-]+)\\s+failed\\s+([^:\\s]+):([^\\s\\->]+)(?:\\s*->\\s*([^:\\s]+))?",
             Pattern.CASE_INSENSITIVE
     );
+    private static final Pattern MIXIN_BRACKET_MOD_PATTERN = Pattern.compile(
+            "(?:Mixin\\s*\\[|->\\s*)([^:\\s\\]]+\\.json):([^\\s\\]]+)\\s+from\\s+mod\\s+([a-z0-9_\\-]+)",
+            Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern MIXIN_TRANSFORM_TARGET_PATTERN = Pattern.compile(
+            "Mixin\\s+transformation\\s+of\\s+([A-Za-z0-9_.$\\/]+)\\s+failed",
+            Pattern.CASE_INSENSITIVE
+    );
     private static final Pattern FROM_MOD_PATTERN = Pattern.compile(
             "(?:from\\s+mod|for\\s+mod|by\\s+mod)\\s+['\"]?([a-z0-9_\\-]+)['\"]?",
             Pattern.CASE_INSENSITIVE
@@ -260,7 +268,7 @@ public final class CrashAnalyzer {
                         systemDetails.put("javaVersion", v);
                     } else if ("Memory".equalsIgnoreCase(k)) {
                         systemDetails.put("memory", v);
-                    } else if ("Fabric Mods".equalsIgnoreCase(k) || "Mod Launcher".equalsIgnoreCase(k)) {
+                    } else if (("Fabric Mods".equalsIgnoreCase(k) || "Mod Launcher".equalsIgnoreCase(k)) && !v.isEmpty()) {
                         systemDetails.put(k, v);
                     }
                 }
@@ -316,6 +324,15 @@ public final class CrashAnalyzer {
             String trimmed = line.trim();
             if (trimmed.isEmpty()) continue;
 
+            // Detect explicit Mixin transformation target class (e.g. "Mixin transformation of net.minecraft.class_9976 failed")
+            Matcher transformTarget = MIXIN_TRANSFORM_TARGET_PATTERN.matcher(trimmed);
+            if (transformTarget.find()) {
+                String targetCls = transformTarget.group(1).replace('/', '.');
+                if (!targetCls.isBlank()) {
+                    targetMinecraftClasses.add(targetCls);
+                }
+            }
+
             // Detect explicit Mixin apply failure messages
             Matcher mixinApply = MIXIN_APPLY_FAILED_PATTERN.matcher(trimmed);
             if (mixinApply.find()) {
@@ -336,12 +353,31 @@ public final class CrashAnalyzer {
                 }
                 mixinClues.add(clue);
                 addSuspect(suspects, modId, 100, "mixin_apply_error", cfg + ":" + mixinClass);
-            } else if (trimmed.toLowerCase(Locale.ROOT).contains("mixin")) {
-                Matcher fromMod = FROM_MOD_PATTERN.matcher(trimmed);
-                while (fromMod.find()) {
-                    String modId = fromMod.group(1);
+            } else {
+                Matcher bracketMixin = MIXIN_BRACKET_MOD_PATTERN.matcher(trimmed);
+                boolean foundBracket = false;
+                while (bracketMixin.find()) {
+                    foundBracket = true;
+                    String cfg = bracketMixin.group(1);
+                    String mixinClass = bracketMixin.group(2);
+                    String modId = bracketMixin.group(3);
+                    JsonObject clue = new JsonObject();
+                    clue.addProperty("type", "mixin_apply_failed");
+                    clue.addProperty("modId", modId);
+                    clue.addProperty("config", cfg);
+                    clue.addProperty("mixinClass", mixinClass);
+                    mixinClues.add(clue);
                     if (isBlameableModId(modId, mods)) {
-                        addSuspect(suspects, modId, 70, "mixin_error_message", truncate(trimmed, 140));
+                        addSuspect(suspects, modId, 100, "mixin_apply_error", cfg + ":" + mixinClass);
+                    }
+                }
+                if (!foundBracket && trimmed.toLowerCase(Locale.ROOT).contains("mixin")) {
+                    Matcher fromMod = FROM_MOD_PATTERN.matcher(trimmed);
+                    while (fromMod.find()) {
+                        String modId = fromMod.group(1);
+                        if (isBlameableModId(modId, mods)) {
+                            addSuspect(suspects, modId, 70, "mixin_error_message", truncate(trimmed, 140));
+                        }
                     }
                 }
             }

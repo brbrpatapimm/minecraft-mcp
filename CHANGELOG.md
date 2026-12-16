@@ -2,6 +2,15 @@
 
 All notable changes to **Minecraft Universal MCP (Fabric 1.21.11)** are documented in this file.
 
+## [1.6.1] - 2026-12-16
+
+### Live-Audit Bug Fixes & Ergonomics
+- **Mixin Owner Attribution (`ReflectionInspector`)**: Fixed `buildModJarIndex()` and `resolveOwnerMod()` where Fabric ZipFS root paths (`"/"`) and uncaught `UnsupportedOperationException` on nested/JiJ `ModOrigin` entries caused mixins to be misattributed to an arbitrary mod (eliminating false-positive crash suspects in `diagnose_crash` and `inspect_mixins`).
+- **Error Group Sorting & Thread Safety (`ErrorFingerprinter`)**: Fixed inverted `.reversed().thenComparingLong(...).reversed()` comparators so `sortBy="lastSeen"` and `sortBy="count"` strictly sort descending; snapshotted `ErrorGroup` state under `synchronized (groups)` to prevent concurrent `TimSort` data races; added normalization for prefixed hex IDs (e.g., `cnpc_7fffbff9` -> `cnpc_<HEX>`) and `0x...` literals.
+- **Fabric/Sponge Mixin Crash Clues (`CrashAnalyzer`)**: Added detection for `Mixin [cfg:Class from mod id]` / `-> cfg:Class from mod id` clues and `Mixin transformation of <class> failed` target extraction; skipped empty `Fabric Mods` / `Mod Launcher` lines in `systemDetails`.
+- **Tool Ergonomics (`RegistryInspector`, `WorldScanner`)**: Stripped optional `minecraft:` prefix in `list_registry` (accepting both `item` and `minecraft:item`), and added `limit` as an alias for `maxResults` in `scan_blocks` and `scan_entities`.
+- **Tests**: Added live-audit regression tests in `CrashDiagnosisTest.java`.
+
 ## [1.6.0] - 2026-12-16
 
 ### Intelligent Crash & Bug Diagnosis
